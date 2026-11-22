@@ -16,11 +16,14 @@ use rustbcx::bc2;
 use rustbcx::bc6h::{self, Bc6hEncSettings};
 use rustbcx::bc7decomp;
 use rustbcx::bc7enc::{Bc7Enc, CompressBlockParams};
+#[cfg(feature = "dds")]
 use rustbcx::dds;
 use rustbcx::ert::{self, ReduceEntropyParams};
 use rustbcx::image::Image;
+#[cfg(feature = "dds")]
 use rustbcx::rdo_bc_encoder::{BlockFormat, RdoBcEncoder, RdoBcParams};
 use rustbcx::rgbcx::{self, Bc1ApproxMode, Rgbcx};
+#[cfg(feature = "dds")]
 use rustbcx::texture::Texture;
 
 /// The two programs make the same blocks from the same seed: a 64-bit linear congruential
@@ -476,6 +479,7 @@ pub fn make_image(random: &mut Random, w: u32, h: u32) -> Image {
 /// pass, every setting varied, and the `.dds` file for each. What `compare/dump.cpp` prints for
 /// the same seed and count.
 // (Written step for step as the C side, `compare/dump.cpp`, has it.)
+#[cfg(feature = "dds")]
 #[allow(clippy::too_many_lines)]
 pub fn rdo(seed: u64, blocks: u32, with_bc7e: bool) -> String {
     const FORMATS: [BlockFormat; 5] = [

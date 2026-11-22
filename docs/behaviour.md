@@ -25,9 +25,10 @@
   reproduces the strict builds.
 
 - **BC6H has two encoders.** `compress_hdr` uses Intel's, which is fast and encodes the
-  unsigned variant only, clamping negative values to zero. `compress_hdr_signed` uses
-  DirectXTex's, which also encodes the signed variant and is considerably slower. Both
-  variants can be decoded.
+  unsigned variant only, clamping negative values to zero. `compress_hdr_thorough` and
+  `compress_hdr_signed` use DirectXTex's (`bc6h_enc`), which encodes both unsigned and signed
+  variants and is considerably slower. Both variants can be decoded, and both support HDR
+  rate-distortion optimisation (`HdrRdoParams` / `ert::reduce_entropy_hdr`).
 
 - **BC6H encoding is weaker on very bright blocks.** The original stores each pixel's squared
   error as an integer, which very bright values overflow, so its choices among such blocks
@@ -38,10 +39,12 @@
   In `bc7e`, mode 7's table of optimal endpoints for a single colour carries the result of
   one p-bit pair over to the next. In the image encoder, the rate-distortion pass compares
   BC4 against the image's red channel, and BC5 against red and green, irrespective of the
-  channels actually encoded.
+  channels actually encoded (set `RdoBcParams::rdo_use_selected_bc45_channels = true` to
+  compare against `bc45_channel0` and `bc45_channel1` instead).
 
-- **`bc7enc` panics when its mode mask leaves a block with no permitted mode**, where the
-  C++ asserts.
+- **`bc7enc` returns an error when its mode mask leaves a block with no permitted mode**,
+  where the C++ asserts (`Bc7Enc::compress_block` returns `Err(CompressBlockError)`, and
+  `RdoBcEncoder::encode` returns `Err(EncodeError::NoMode)`).
 
 - **The originals' globals are values.** The tables that the C++ and ISPC code populate at
   start-up are owned by `Rgbcx::new`, `Bc7Enc::new` and `Bc7e::new`. No initialisation call
@@ -49,9 +52,11 @@
   first use and copied thereafter, so constructing an encoder per texture costs almost
   nothing.
 
-- **Mip levels are box-filtered.** Each level is the plain average of two-by-two pixels of
-  the stored values (of floats, for HDR). For another filter, or for averaging sRGB images
-  in linear light, generate the levels yourself and encode each with `RdoBcEncoder`.
+- **Mip levels default to box filtering, with configurable filters available.** `compress`
+  and `Image::half` take the plain average of two-by-two stored values (and floats for HDR).
+  For gamma-correct sRGB downsampling, premultiplied-alpha weighting, or XYZ-renormalized
+  tangent-space normal maps (all with polyphase box weighting on odd dimensions), use
+  `MipFilter` with `Image::half_filtered` or `texture::compress_with_mip_filter`.
 
 ### Image files
 

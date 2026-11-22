@@ -7,8 +7,10 @@
 //! after the rate-distortion pass and of what they unpack to. `compare/compare.sh` is the full
 //! comparison.
 
+#[cfg(feature = "dds")]
 mod made_up;
 
+#[cfg(feature = "dds")]
 #[test]
 fn packs_images_as_the_cpp_does() {
     let printed = [

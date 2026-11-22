@@ -13,13 +13,13 @@ use crate::rgbcx_tables::{
     NUM_UNIQUE_TOTAL_ORDERINGS3, NUM_UNIQUE_TOTAL_ORDERINGS4, UNIQUE_TOTAL_ORDERS3,
     UNIQUE_TOTAL_ORDERS4,
 };
-use crate::{halves, halves_mut};
+use crate::{LengthMismatch, halves, halves_mut, parallel};
 
 /// A pixel: red, green, blue, alpha.
 pub type Color32 = [u8; 4];
 
 /// How a GPU works out the two colours between a BC1 block's endpoints.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Bc1ApproxMode {
     /// The default mode. No rounding for 4-color colors 2,3. My older tools/compressors use
     /// this mode. This matches the D3D10 docs on BC1.
@@ -357,11 +357,7 @@ fn lookup_total_ordering_index3(hash: &[u16; 256], hist: [u8; 3]) -> u32 {
     }
 }
 
-/// The encoder for BC1 and BC3 blocks: the tables `rgbcx::init` makes, for one way of
-/// interpolating.
-#[derive(Clone)]
-pub struct Rgbcx {
-    approx_mode: Bc1ApproxMode,
+struct RgbcxTables {
     match5_equals_1: [Bc1MatchEntry; 256],
     match6_equals_1: [Bc1MatchEntry; 256],
     match5_half: [Bc1MatchEntry; 256],
@@ -370,6 +366,22 @@ pub struct Rgbcx {
     selector_factors4: Vec<[f32; 3]>,
     total_ordering3_hash: [u16; 256],
     selector_factors3: Vec<[f32; 3]>,
+}
+
+/// The encoder for BC1 and BC3 blocks: the tables `rgbcx::init` makes, for one way of
+/// interpolating.
+#[derive(Clone, Copy)]
+pub struct Rgbcx {
+    approx_mode: Bc1ApproxMode,
+    tables: &'static RgbcxTables,
+}
+
+impl std::fmt::Debug for Rgbcx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Rgbcx")
+            .field("approx_mode", &self.approx_mode)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for Rgbcx {
@@ -395,16 +407,21 @@ type Vec3F = [f32; 3];
 
 impl Rgbcx {
     /// `rgbcx::init`: the encoder with its tables. `mode` is how the blocks will be decoded.
-    /// The tables of a mode are made the first time and copied from then on.
+    /// The tables of a mode are made the first time and shared without heap allocation from
+    /// then on.
+    #[must_use]
     pub fn new(mode: Bc1ApproxMode) -> Rgbcx {
-        static TABLES: [std::sync::OnceLock<Rgbcx>; 4] = [const { std::sync::OnceLock::new() }; 4];
-        TABLES[mode as usize]
-            .get_or_init(|| Rgbcx::make_tables(mode))
-            .clone()
+        static TABLES: [std::sync::OnceLock<RgbcxTables>; 4] =
+            [const { std::sync::OnceLock::new() }; 4];
+        let tables = TABLES[mode as usize].get_or_init(|| Rgbcx::make_tables(mode));
+        Rgbcx {
+            approx_mode: mode,
+            tables,
+        }
     }
 
     /// Makes the tables.
-    fn make_tables(mode: Bc1ApproxMode) -> Rgbcx {
+    fn make_tables(mode: Bc1ApproxMode) -> RgbcxTables {
         let mut bc1_expand5 = [0u8; 32];
         for (i, value) in bc1_expand5.iter_mut().enumerate() {
             *value = ((i << 3) | (i >> 2)) as u8;
@@ -444,8 +461,7 @@ impl Rgbcx {
             selector_factors3.push(compute_selector_factors(weight_accum, 2.0));
         }
 
-        Rgbcx {
-            approx_mode: mode,
+        RgbcxTables {
             match5_equals_1: prepare_bc1_single_color_table(&bc1_expand5, mode, false),
             match6_equals_1: prepare_bc1_single_color_table(&bc1_expand6, mode, false),
             match5_half: prepare_bc1_single_color_table(&bc1_expand5, mode, true),
@@ -477,20 +493,20 @@ impl Rgbcx {
         let (mut max16, mut min16) = (-1i32, 0i32);
 
         if allow_3color {
-            let err4 = u32::from(self.match5_equals_1[fr].e)
-                + u32::from(self.match6_equals_1[fg].e)
-                + u32::from(self.match5_equals_1[fb].e);
-            let err3 = u32::from(self.match5_half[fr].e)
-                + u32::from(self.match6_half[fg].e)
-                + u32::from(self.match5_half[fb].e);
+            let err4 = u32::from(self.tables.match5_equals_1[fr].e)
+                + u32::from(self.tables.match6_equals_1[fg].e)
+                + u32::from(self.tables.match5_equals_1[fb].e);
+            let err3 = u32::from(self.tables.match5_half[fr].e)
+                + u32::from(self.tables.match6_half[fg].e)
+                + u32::from(self.tables.match5_half[fb].e);
 
             if err3 < err4 {
-                max16 = (i32::from(self.match5_half[fr].hi) << 11)
-                    | (i32::from(self.match6_half[fg].hi) << 5)
-                    | i32::from(self.match5_half[fb].hi);
-                min16 = (i32::from(self.match5_half[fr].lo) << 11)
-                    | (i32::from(self.match6_half[fg].lo) << 5)
-                    | i32::from(self.match5_half[fb].lo);
+                max16 = (i32::from(self.tables.match5_half[fr].hi) << 11)
+                    | (i32::from(self.tables.match6_half[fg].hi) << 5)
+                    | i32::from(self.tables.match5_half[fb].hi);
+                min16 = (i32::from(self.tables.match5_half[fr].lo) << 11)
+                    | (i32::from(self.tables.match6_half[fg].lo) << 5)
+                    | i32::from(self.tables.match5_half[fb].lo);
 
                 if max16 > min16 {
                     std::mem::swap(&mut max16, &mut min16);
@@ -499,12 +515,12 @@ impl Rgbcx {
         }
 
         if max16 == -1 {
-            max16 = (i32::from(self.match5_equals_1[fr].hi) << 11)
-                | (i32::from(self.match6_equals_1[fg].hi) << 5)
-                | i32::from(self.match5_equals_1[fb].hi);
-            min16 = (i32::from(self.match5_equals_1[fr].lo) << 11)
-                | (i32::from(self.match6_equals_1[fg].lo) << 5)
-                | i32::from(self.match5_equals_1[fb].lo);
+            max16 = (i32::from(self.tables.match5_equals_1[fr].hi) << 11)
+                | (i32::from(self.tables.match6_equals_1[fg].hi) << 5)
+                | i32::from(self.tables.match5_equals_1[fb].hi);
+            min16 = (i32::from(self.tables.match5_equals_1[fr].lo) << 11)
+                | (i32::from(self.tables.match6_equals_1[fg].lo) << 5)
+                | i32::from(self.tables.match5_equals_1[fb].lo);
 
             if min16 == max16 {
                 // Always forbid 3 color blocks
@@ -571,8 +587,8 @@ fn compute_least_squares_endpoints4_rgb(
     let mut uq00 = [0u32; 3];
     let mut weight_accum = 0u32;
     for i in 0..16 {
-        let sel = u32::from(selectors[i]);
-        weight_accum += WEIGHT_VALS4[sel as usize & 3];
+        let sel = u32::from(selectors[i] & 3);
+        weight_accum += WEIGHT_VALS4[sel as usize];
         for c in 0..3 {
             uq00[c] += sel * u32::from(colors[i][c]);
         }
@@ -646,14 +662,14 @@ fn compute_least_squares_endpoints3_rgb(
             continue;
         }
 
-        let sel = selectors[i];
+        let sel = selectors[i] & 3;
         if sel == 3 {
             continue;
         }
 
-        weight_accum += WEIGHT_VALS3[usize::from(sel) % 3];
+        weight_accum += WEIGHT_VALS3[usize::from(sel)];
 
-        let tsel = TRAN[usize::from(sel) % 3];
+        let tsel = TRAN[usize::from(sel)];
         for c in 0..3 {
             uq00[c] += tsel * i32::from(color[c]);
             total[c] += i32::from(color[c]);
@@ -742,13 +758,14 @@ fn bc1_encode4(
     hg: i32,
     hb: i32,
     sels: &[u8; 16],
+    keep_selectors: bool,
 ) {
     const SEL_TRANS: [u32; 4] = [0, 2, 3, 1];
     let mut lc16 = pack_unscaled_color(lr, lg, lb);
     let mut hc16 = pack_unscaled_color(hr, hg, hb);
 
     // Always forbid 3 color blocks
-    if lc16 == hc16 {
+    if lc16 == hc16 && !keep_selectors {
         let mut mask = 0u8;
 
         // Make l > h
@@ -766,7 +783,15 @@ fn bc1_encode4(
         dst[4..].fill(mask);
     } else {
         let mut invert_mask = 0u8;
-        if lc16 < hc16 {
+        if lc16 == hc16 {
+            if hc16 > 0 {
+                hc16 -= 1;
+            } else {
+                lc16 = 1;
+                hc16 = 0;
+                invert_mask = 0x55;
+            }
+        } else if lc16 < hc16 {
             std::mem::swap(&mut lc16, &mut hc16);
             invert_mask = 0x55;
         }
@@ -816,7 +841,7 @@ fn bc1_encode3(
         }
     } else {
         for i in 0..16 {
-            packed_sels |= u32::from(sels[i]) << (i * 2);
+            packed_sels |= u32::from(sels[i] & 3) << (i * 2);
         }
     }
 
@@ -1322,9 +1347,9 @@ impl Rgbcx {
     /// or 4-colour mode: lr, lg, lb, hr, hg, hb.
     fn match_endpoints(&self, half: bool, avg: [i32; 3]) -> [i32; 6] {
         let (table5, table6) = if half {
-            (&self.match5_half, &self.match6_half)
+            (&self.tables.match5_half, &self.tables.match6_half)
         } else {
-            (&self.match5_equals_1, &self.match6_equals_1)
+            (&self.tables.match5_equals_1, &self.tables.match6_equals_1)
         };
         let (r, g, b) = (
             table5[avg[0] as usize & 255],
@@ -1612,7 +1637,7 @@ impl Rgbcx {
         force_selectors: Option<&[u8; 16]>,
     ) -> bool {
         if let Some(forced) = force_selectors
-            && forced.contains(&3)
+            && forced.iter().any(|&s| (s & 3) == 3)
         {
             return false;
         }
@@ -1697,7 +1722,7 @@ impl Rgbcx {
             }
 
             let orig_total_order_index =
-                lookup_total_ordering_index3(&self.total_ordering3_hash, hist) as usize;
+                lookup_total_ordering_index3(&self.tables.total_ordering3_hash, hist) as usize;
 
             let sums = sums_along_axis(pixels, lr, lg, lb, hr, hg, hb, total);
 
@@ -1725,7 +1750,7 @@ impl Rgbcx {
                         &mut xl,
                         &mut xh,
                         total,
-                        self.selector_factors3[s as usize],
+                        self.tables.selector_factors3[s as usize],
                         s as usize,
                         &sums,
                     );
@@ -2364,6 +2389,14 @@ impl Rgbcx {
         total_orderings_to_try3: u32,
         force_selectors: Option<&[u8; 16]>,
     ) {
+        let masked_selectors: [u8; 16];
+        let force_selectors = if let Some(forced) = force_selectors {
+            masked_selectors = forced.map(|s| s & 3);
+            Some(&masked_selectors)
+        } else {
+            None
+        };
+
         let (fr, fg, fb) = (
             u32::from(pixels[0][0]),
             u32::from(pixels[0][1]),
@@ -2381,7 +2414,7 @@ impl Rgbcx {
             j -= 1;
         }
 
-        if j == 0 {
+        if j == 0 && force_selectors.is_none() {
             self.encode_bc1_solid_block(
                 dst,
                 fr,
@@ -2651,7 +2684,7 @@ impl Rgbcx {
                 }
 
                 let orig_total_order_index =
-                    lookup_total_ordering_index4(&self.total_ordering4_hash, hist) as usize;
+                    lookup_total_ordering_index4(&self.tables.total_ordering4_hash, hist) as usize;
 
                 let sums = sums_along_axis(
                     pixels, results.lr, results.lg, results.lb, results.hr, results.hg, results.hb,
@@ -2687,7 +2720,7 @@ impl Rgbcx {
                             &mut xl,
                             &mut xh,
                             total,
-                            self.selector_factors4[s as usize],
+                            self.tables.selector_factors4[s as usize],
                             s as usize,
                             &sums,
                         );
@@ -2796,8 +2829,355 @@ impl Rgbcx {
                 results.hg,
                 results.hb,
                 &results.sels,
+                force_selectors.is_some(),
             );
         }
+    }
+
+    /// Finds the best opaque 3-colour selectors (`0..=2`) for opaque texels and `3` for
+    /// transparent texels, returning the squared RGB error over the opaque texels.
+    fn bc1_find_sels3_opaque(
+        &self,
+        pixels: &[Color32; 16],
+        opaque: &[bool; 16],
+        lr: i32,
+        lg: i32,
+        lb: i32,
+        hr: i32,
+        hg: i32,
+        hb: i32,
+        sels: &mut [u8; 16],
+        cur_err: u32,
+    ) -> u32 {
+        let [block_r, block_g, block_b] = self.bc1_get_block_colors3(
+            lr as u32, lg as u32, lb as u32, hr as u32, hg as u32, hb as u32,
+        );
+        let mut total_err = 0u32;
+        for i in 0..16 {
+            if !opaque[i] {
+                sels[i] = 3;
+                continue;
+            }
+            let (r, g, b) = (
+                i32::from(pixels[i][0]),
+                i32::from(pixels[i][1]),
+                i32::from(pixels[i][2]),
+            );
+            let mut best_err = (squarei(block_r[0] as i32 - r)
+                + squarei(block_g[0] as i32 - g)
+                + squarei(block_b[0] as i32 - b)) as u32;
+            let mut best_sel = 0u8;
+
+            let err1 = (squarei(block_r[1] as i32 - r)
+                + squarei(block_g[1] as i32 - g)
+                + squarei(block_b[1] as i32 - b)) as u32;
+            if err1 < best_err {
+                best_err = err1;
+                best_sel = 1;
+            }
+
+            let err2 = (squarei(block_r[2] as i32 - r)
+                + squarei(block_g[2] as i32 - g)
+                + squarei(block_b[2] as i32 - b)) as u32;
+            if err2 < best_err {
+                best_err = err2;
+                best_sel = 2;
+            }
+
+            total_err = total_err.wrapping_add(best_err);
+            if total_err >= cur_err {
+                return total_err;
+            }
+            sels[i] = best_sel;
+        }
+        total_err
+    }
+
+    /// Encodes a 4x4 block of RGBA pixels to BC1 format with 1-bit punchthrough alpha.
+    ///
+    /// Texels with `pixel[3] < alpha_threshold` are treated as transparent and receive 3-colour
+    /// mode selector `3` (which unpacks to `[0, 0, 0, 0]`). Opaque texels (`pixel[3] >=
+    /// alpha_threshold`) receive opaque selectors (`0..=2` when mixed with transparent texels,
+    /// or full BC1 encoding without black-transparency substitution when all 16 texels are
+    /// opaque).
+    #[allow(clippy::too_many_lines)]
+    pub fn encode_bc1_alpha(
+        &self,
+        level: u32,
+        dst: &mut [u8; 8],
+        pixels: &[Color32; 16],
+        alpha_threshold: u8,
+    ) {
+        let mut opaque = [false; 16];
+        let mut opaque_count = 0i32;
+        let mut total = [0i32; 3];
+        let mut min = [255i32; 3];
+        let mut max = [0i32; 3];
+        let mut first_rgb = [0u8; 3];
+        let mut single_color = true;
+
+        for (i, pixel) in pixels.iter().enumerate() {
+            if pixel[3] >= alpha_threshold {
+                opaque[i] = true;
+                let rgb = [pixel[0], pixel[1], pixel[2]];
+                if opaque_count == 0 {
+                    first_rgb = rgb;
+                } else if rgb != first_rgb {
+                    single_color = false;
+                }
+                opaque_count += 1;
+                for c in 0..3 {
+                    let v = i32::from(rgb[c]);
+                    total[c] += v;
+                    min[c] = min[c].min(v);
+                    max[c] = max[c].max(v);
+                }
+            }
+        }
+
+        if opaque_count == 16 {
+            self.encode_bc1(level, dst, pixels, true, false, None);
+            return;
+        }
+        if opaque_count == 0 {
+            *dst = [0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF];
+            return;
+        }
+
+        let avg = [
+            (total[0] + (opaque_count >> 1)) / opaque_count,
+            (total[1] + (opaque_count >> 1)) / opaque_count,
+            (total[2] + (opaque_count >> 1)) / opaque_count,
+        ];
+
+        let mut best_err = u32::MAX;
+        let mut best_endpts = [0i32; 6];
+        let mut best_sels = [3u8; 16];
+
+        let evaluate_candidate = |cand: [i32; 6],
+                                  best_err: &mut u32,
+                                  best_endpts: &mut [i32; 6],
+                                  best_sels: &mut [u8; 16]| {
+            let [mut lr, mut lg, mut lb, mut hr, mut hg, mut hb] = cand;
+            let mut sels = [3u8; 16];
+            let mut err = self.bc1_find_sels3_opaque(
+                pixels,
+                &opaque,
+                lr,
+                lg,
+                lb,
+                hr,
+                hg,
+                hb,
+                &mut sels,
+                u32::MAX,
+            );
+
+            let ls_passes = if level >= 3 { 2 } else { 1 };
+            for _ in 0..ls_passes {
+                if err == 0 {
+                    break;
+                }
+                let (mut xl, mut xh) = ([0f32; 3], [0f32; 3]);
+                let [lr2, lg2, lb2, hr2, hg2, hb2] =
+                    if compute_least_squares_endpoints3_rgb(false, pixels, &sels, &mut xl, &mut xh)
+                    {
+                        let [hr2, hg2, hb2, lr2, lg2, lb2] = precise_round_565(&xl, &xh);
+                        [lr2, lg2, lb2, hr2, hg2, hb2]
+                    } else {
+                        self.match_endpoints(true, avg)
+                    };
+                if [lr, lg, lb, hr, hg, hb] == [lr2, lg2, lb2, hr2, hg2, hb2] {
+                    break;
+                }
+                let mut sels2 = [3u8; 16];
+                let err2 = self.bc1_find_sels3_opaque(
+                    pixels, &opaque, lr2, lg2, lb2, hr2, hg2, hb2, &mut sels2, err,
+                );
+                if err2 < err {
+                    err = err2;
+                    [lr, lg, lb, hr, hg, hb] = [lr2, lg2, lb2, hr2, hg2, hb2];
+                    sels = sels2;
+                } else {
+                    break;
+                }
+            }
+
+            if err < *best_err {
+                *best_err = err;
+                *best_endpts = [lr, lg, lb, hr, hg, hb];
+                *best_sels = sels;
+            }
+        };
+
+        if single_color {
+            let direct = [
+                i32::from(to_5(u32::from(first_rgb[0]))),
+                i32::from(to_6(u32::from(first_rgb[1]))),
+                i32::from(to_5(u32::from(first_rgb[2]))),
+                i32::from(to_5(u32::from(first_rgb[0]))),
+                i32::from(to_6(u32::from(first_rgb[1]))),
+                i32::from(to_5(u32::from(first_rgb[2]))),
+            ];
+            evaluate_candidate(direct, &mut best_err, &mut best_endpts, &mut best_sels);
+            let matched = self.match_endpoints(
+                true,
+                [
+                    i32::from(first_rgb[0]),
+                    i32::from(first_rgb[1]),
+                    i32::from(first_rgb[2]),
+                ],
+            );
+            evaluate_candidate(matched, &mut best_err, &mut best_endpts, &mut best_sels);
+        } else {
+            // Candidate 1: PCA over opaque texels.
+            let mut icov = [0i32; 6];
+            for (i, pixel) in pixels.iter().enumerate() {
+                if !opaque[i] {
+                    continue;
+                }
+                let r = i32::from(pixel[0]) - avg[0];
+                let g = i32::from(pixel[1]) - avg[1];
+                let b = i32::from(pixel[2]) - avg[2];
+                icov[0] += r * r;
+                icov[1] += r * g;
+                icov[2] += r * b;
+                icov[3] += g * g;
+                icov[4] += g * b;
+                icov[5] += b * b;
+            }
+            let cov = icov.map(|v| v as f32 * (1.0f32 / 255.0f32));
+            let mut xr = (max[0] - min[0]) as f32;
+            let mut xg = (max[1] - min[1]) as f32;
+            let mut xb = (max[2] - min[2]) as f32;
+            if icov[2] < 0 {
+                xr = -xr;
+            }
+            if icov[4] < 0 {
+                xg = -xg;
+            }
+            let power_iters = if level >= 4 { 6 } else { 4 };
+            for _ in 0..power_iters {
+                let r = xr * cov[0] + xg * cov[1] + xb * cov[2];
+                let g = xr * cov[1] + xg * cov[3] + xb * cov[4];
+                let b = xr * cov[2] + xg * cov[4] + xb * cov[5];
+                xr = r;
+                xg = g;
+                xb = b;
+            }
+            let k = maximum3(xr.abs(), xg.abs(), xb.abs());
+            let (mut saxis_r, mut saxis_g, mut saxis_b) = (306i32, 601i32, 117i32);
+            if k >= 2.0 {
+                let m = 1024.0f32 / k;
+                saxis_r = f2i(xr * m);
+                saxis_g = f2i(xg * m);
+                saxis_b = f2i(xb * m);
+            }
+            let (mut low_dot, mut high_dot) = (i32::MAX, i32::MIN);
+            let (mut low_c, mut high_c) = (0usize, 0usize);
+            for (i, pixel) in pixels.iter().enumerate() {
+                if !opaque[i] {
+                    continue;
+                }
+                let dot = i32::from(pixel[0])
+                    .wrapping_mul(saxis_r)
+                    .wrapping_add(i32::from(pixel[1]).wrapping_mul(saxis_g))
+                    .wrapping_add(i32::from(pixel[2]).wrapping_mul(saxis_b));
+                if dot < low_dot {
+                    low_dot = dot;
+                    low_c = i;
+                }
+                if dot > high_dot {
+                    high_dot = dot;
+                    high_c = i;
+                }
+            }
+            let pca_cand = [
+                i32::from(to_5(u32::from(pixels[low_c][0]))),
+                i32::from(to_6(u32::from(pixels[low_c][1]))),
+                i32::from(to_5(u32::from(pixels[low_c][2]))),
+                i32::from(to_5(u32::from(pixels[high_c][0]))),
+                i32::from(to_6(u32::from(pixels[high_c][1]))),
+                i32::from(to_5(u32::from(pixels[high_c][2]))),
+            ];
+            evaluate_candidate(pca_cand, &mut best_err, &mut best_endpts, &mut best_sels);
+
+            if best_err != 0 {
+                // Candidate 2: inset bounding box over opaque texels.
+                let mut l = min.map(|v| v as f32 * (1.0f32 / 255.0f32));
+                let mut h = max.map(|v| v as f32 * (1.0f32 / 255.0f32));
+                let bias = 8.0f32 / 255.0f32;
+                for c in 0..3 {
+                    let inset = (h[c] - l[c] - bias) * (1.0f32 / 16.0f32);
+                    l[c] = clampf(l[c] + inset, 0.0, 1.0);
+                    h[c] = clampf(h[c] - inset, 0.0, 1.0);
+                }
+                if icov[2] < 0 {
+                    std::mem::swap(&mut l[0], &mut h[0]);
+                }
+                if icov[4] < 0 {
+                    std::mem::swap(&mut l[1], &mut h[1]);
+                }
+                let bbox_cand = precise_round_565(&l, &h);
+                evaluate_candidate(bbox_cand, &mut best_err, &mut best_endpts, &mut best_sels);
+            }
+
+            if best_err != 0 && level >= 6 {
+                let matched = self.match_endpoints(true, avg);
+                evaluate_candidate(matched, &mut best_err, &mut best_endpts, &mut best_sels);
+            }
+        }
+
+        if best_err != 0 && level >= 13 {
+            let search_rounds = match level {
+                13 => 20,
+                14 | 15 => 32,
+                _ => 256,
+            };
+            let (mut prev_improvement, mut forbidden_direction) = (0i32, -1i32);
+            for i in 0..search_rounds {
+                if forbidden_direction == (i & 31) {
+                    continue;
+                }
+                let voxel = ADJACENT_VOXELS[(i & 15) as usize];
+                let mut cand = best_endpts;
+                if (i >> 4) & 1 != 0 {
+                    cand[0] = clampi(cand[0] + i32::from(voxel[0]), 0, 31);
+                    cand[1] = clampi(cand[1] + i32::from(voxel[1]), 0, 63);
+                    cand[2] = clampi(cand[2] + i32::from(voxel[2]), 0, 31);
+                } else {
+                    cand[3] = clampi(cand[3] + i32::from(voxel[0]), 0, 31);
+                    cand[4] = clampi(cand[4] + i32::from(voxel[1]), 0, 63);
+                    cand[5] = clampi(cand[5] + i32::from(voxel[2]), 0, 31);
+                }
+                let mut sels = [3u8; 16];
+                let err = self.bc1_find_sels3_opaque(
+                    pixels, &opaque, cand[0], cand[1], cand[2], cand[3], cand[4], cand[5],
+                    &mut sels, best_err,
+                );
+                if err < best_err {
+                    best_err = err;
+                    best_endpts = cand;
+                    best_sels = sels;
+                    forbidden_direction = i32::from(voxel[3]) | (i & 16);
+                    prev_improvement = i;
+                }
+                if i - prev_improvement > 32 {
+                    break;
+                }
+            }
+        }
+
+        bc1_encode3(
+            dst,
+            best_endpts[0],
+            best_endpts[1],
+            best_endpts[2],
+            best_endpts[3],
+            best_endpts[4],
+            best_endpts[5],
+            &best_sels,
+        );
     }
 
     /// Encodes a 4x4 block of RGBA pixels to BC3 format. There are two `encode_bc3()` functions.
@@ -2858,10 +3238,55 @@ impl Rgbcx {
 
 // BC3-5
 
+/// Checks once upfront that `pixels` can hold 16 values `stride` apart without `i * stride`
+/// wrapping around, returning the bounded window `&pixels[..=stride * 15]`.
+#[inline]
+fn strided_window_16<T>(pixels: &[T], stride: usize) -> &[T] {
+    let last = stride.checked_mul(15).expect("stride * 15 overflows usize");
+    assert!(
+        pixels.len() > last,
+        "slice of length {} is too short for 16 values at stride {stride} (last index {last})",
+        pixels.len(),
+    );
+    &pixels[..=last]
+}
+
+/// Mutable counterpart to [`strided_window_16`].
+#[inline]
+fn strided_window_16_mut<T>(pixels: &mut [T], stride: usize) -> &mut [T] {
+    let last = stride.checked_mul(15).expect("stride * 15 overflows usize");
+    assert!(
+        pixels.len() > last,
+        "slice of length {} is too short for 16 values at stride {stride} (last index {last})",
+        pixels.len(),
+    );
+    &mut pixels[..=last]
+}
+
+/// Checks once upfront that `pixels` of length `len` can hold both `chan0` and `chan1` for 16
+/// pixels `stride` apart without overflow or partial writes.
+#[inline]
+fn check_strided_2chan_16(len: usize, chan0: usize, chan1: usize, stride: usize) {
+    let span = stride.checked_mul(15).expect("stride * 15 overflows usize");
+    let last = chan0
+        .max(chan1)
+        .checked_add(span)
+        .expect("channel offset + stride * 15 overflows usize");
+    assert!(
+        len > last,
+        "slice of length {len} is too short for channels ({chan0}, {chan1}) at stride {stride} (last index {last})",
+    );
+}
+
 /// Encodes a single channel to BC4. `pixels` holds the 16 values `stride` bytes apart (4 for
 /// one channel of RGBA pixels, 1 for values by themselves).
+///
+/// # Panics
+///
+/// Panics if `stride * 15` overflows `usize` or `pixels.len() <= stride * 15`.
 pub fn encode_bc4(dst: &mut [u8; 8], pixels: &[u8], stride: usize) {
     const TRAN: [u64; 8] = [1, 7, 6, 5, 4, 3, 2, 0];
+    let pixels = strided_window_16(pixels, stride);
     let value = |i: usize| u32::from(pixels[i * stride]);
 
     let mut min_v = value(0);
@@ -2950,6 +3375,10 @@ fn bc4_get_block_values(l: u32, h: u32) -> [u8; 8] {
 /// Encodes a single channel to BC4, searching the endpoints near the lowest and highest
 /// values (`search_rad` either way) in the modes `mode_flag` allows ([`BC4_USE_MODE8_FLAG`],
 /// [`BC4_USE_MODE6_FLAG`]). Returns the squared error of the block it chose.
+///
+/// # Panics
+///
+/// Panics if `stride * 15` overflows `usize` or `pixels.len() <= stride * 15`.
 pub fn encode_bc4_hq(
     dst: &mut [u8; 8],
     pixels: &[u8],
@@ -2958,6 +3387,11 @@ pub fn encode_bc4_hq(
     mode_flag: u32,
     force_selectors: Option<&[u8; 16]>,
 ) -> u32 {
+    let pixels = strided_window_16(pixels, stride);
+    if mode_flag & BC4_USE_ALL_MODES == 0 {
+        *dst = [0; 8];
+        return u32::MAX;
+    }
     let value = |i: usize| u32::from(pixels[i * stride]);
 
     let (mut min_val, mut max_val) = (255u32, 0u32);
@@ -2966,7 +3400,7 @@ pub fn encode_bc4_hq(
         max_val = max_val.max(value(i));
     }
 
-    if min_val == max_val {
+    if min_val == max_val && force_selectors.is_none() {
         if mode_flag & BC4_USE_MODE6_FLAG != 0 {
             dst[0] = min_val as u8;
             dst[1] = min_val as u8;
@@ -2982,22 +3416,29 @@ pub fn encode_bc4_hq(
         return 0;
     }
 
+    *dst = [0; 8];
     let mut best_err = u32::MAX;
-    let search_rad = search_rad as i32;
+    let search_rad = search_rad.min(255) as i32;
 
     for mode in 0..2 {
         if mode_flag & (1 << mode) == 0 {
             continue;
         }
 
-        for lo_delta in -search_rad..=search_rad {
-            for hi_delta in -search_rad..=search_rad {
+        let mode_rad = if min_val == max_val && mode == 0 {
+            search_rad.max(1)
+        } else {
+            search_rad
+        };
+
+        for lo_delta in -mode_rad..=mode_rad {
+            for hi_delta in -mode_rad..=mode_rad {
                 let mut endpoints = [
                     clampi((max_val as i32).wrapping_add(hi_delta), 0, 255) as u8,
                     clampi((min_val as i32).wrapping_add(lo_delta), 0, 255) as u8,
                 ];
 
-                if endpoints[0] == endpoints[1] {
+                if endpoints[0] == endpoints[1] && !(min_val == max_val && mode == 1) {
                     continue;
                 }
 
@@ -3049,7 +3490,7 @@ pub fn encode_bc4_hq(
 
                     let mut sel_vals = 0u64;
                     for i in 0..16 {
-                        sel_vals |= u64::from(trial_sels[i]) << (i * 3);
+                        sel_vals |= u64::from(trial_sels[i] & 7) << (i * 3);
                     }
 
                     dst[0] = endpoints[0];
@@ -3065,13 +3506,24 @@ pub fn encode_bc4_hq(
 
 /// Encodes two channels to BC5. `chan0` and `chan1` are the places of the two channels in a
 /// pixel, and `stride` the size of a pixel (4 for RGBA).
+///
+/// # Panics
+///
+/// Panics if `stride * 15` or `max(chan0, chan1) + stride * 15` overflows `usize`, or if
+/// `pixels.len() <= max(chan0, chan1) + stride * 15`.
 pub fn encode_bc5(dst: &mut [u8; 16], pixels: &[u8], chan0: usize, chan1: usize, stride: usize) {
+    check_strided_2chan_16(pixels.len(), chan0, chan1, stride);
     let (first, second) = halves_mut(dst);
     encode_bc4(first, &pixels[chan0..], stride);
     encode_bc4(second, &pixels[chan1..], stride);
 }
 
 /// Encodes two channels to BC5 with [`encode_bc4_hq`].
+///
+/// # Panics
+///
+/// Panics if `stride * 15` or `max(chan0, chan1) + stride * 15` overflows `usize`, or if
+/// `pixels.len() <= max(chan0, chan1) + stride * 15`.
 pub fn encode_bc5_hq(
     dst: &mut [u8; 16],
     pixels: &[u8],
@@ -3081,6 +3533,7 @@ pub fn encode_bc5_hq(
     alpha_search_rad: u32,
     alpha_modes: u32,
 ) {
+    check_strided_2chan_16(pixels.len(), chan0, chan1, stride);
     let (first, second) = halves_mut(dst);
     encode_bc4_hq(
         first,
@@ -3221,7 +3674,12 @@ pub fn unpack_bc1(
 }
 
 /// Unpacks a BC4 block to 16 values, `stride` bytes apart in `pixels`.
+///
+/// # Panics
+///
+/// Panics if `stride * 15` overflows `usize` or `pixels.len() <= stride * 15`.
 pub fn unpack_bc4(block: &[u8; 8], pixels: &mut [u8], stride: usize) {
+    let pixels = strided_window_16_mut(pixels, stride);
     let sel_values = bc4_get_block_values(u32::from(block[0]), u32::from(block[1]));
 
     let mut selector_bits = 0u64;
@@ -3247,10 +3705,1139 @@ pub fn unpack_bc3(block: &[u8; 16], pixels: &mut [Color32; 16], mode: Bc1ApproxM
 
 /// Unpacks a BC5 block into two channels of the pixels (it writes RG by default: `chan0` 0,
 /// `chan1` 1, `stride` 4).
+///
+/// # Panics
+///
+/// Panics if `stride * 15` or `max(chan0, chan1) + stride * 15` overflows `usize`, or if
+/// `pixels.len() <= max(chan0, chan1) + stride * 15`.
 pub fn unpack_bc5(block: &[u8; 16], pixels: &mut [u8], chan0: usize, chan1: usize, stride: usize) {
+    check_strided_2chan_16(pixels.len(), chan0, chan1, stride);
     let (first, second) = halves(block);
     unpack_bc4(first, &mut pixels[chan0..], stride);
     unpack_bc4(second, &mut pixels[chan1..], stride);
+}
+
+// Signed BC4_SNORM / BC5_SNORM and multi-threaded batch helpers
+
+#[inline]
+fn div_round_signed(num: i32, den: i32) -> i8 {
+    let half = den / 2;
+    if num >= 0 {
+        ((num + half) / den) as i8
+    } else {
+        ((num - half) / den) as i8
+    }
+}
+
+#[inline]
+fn bc4s_get_block_values6(c0: i32, c1: i32) -> [i8; 8] {
+    [
+        c0 as i8,
+        c1 as i8,
+        div_round_signed(c0 * 4 + c1, 5),
+        div_round_signed(c0 * 3 + c1 * 2, 5),
+        div_round_signed(c0 * 2 + c1 * 3, 5),
+        div_round_signed(c0 + c1 * 4, 5),
+        -128,
+        127,
+    ]
+}
+
+#[inline]
+fn bc4s_get_block_values8(c0: i32, c1: i32) -> [i8; 8] {
+    [
+        c0 as i8,
+        c1 as i8,
+        div_round_signed(c0 * 6 + c1, 7),
+        div_round_signed(c0 * 5 + c1 * 2, 7),
+        div_round_signed(c0 * 4 + c1 * 3, 7),
+        div_round_signed(c0 * 3 + c1 * 4, 7),
+        div_round_signed(c0 * 2 + c1 * 5, 7),
+        div_round_signed(c0 + c1 * 6, 7),
+    ]
+}
+
+/// The eight signed `i8` values a `BC4_SNORM` block's two signed endpoints stand for per the
+/// Direct3D 11 / Vulkan RGTC SNORM specification.
+#[inline]
+fn bc4s_get_block_values(r0: i8, r1: i8) -> [i8; 8] {
+    let c0 = i32::from(r0.max(-127));
+    let c1 = i32::from(r1.max(-127));
+    if r0 > r1 {
+        bc4s_get_block_values8(c0, c1)
+    } else {
+        bc4s_get_block_values6(c0, c1)
+    }
+}
+
+#[inline]
+fn bc4s_pack_best_selectors(
+    dst: &mut [u8; 8],
+    r0: i8,
+    r1: i8,
+    pixels: &[i8],
+    stride: usize,
+) -> u32 {
+    let vals = bc4s_get_block_values(r0, r1);
+    let mut sel_bits = 0u64;
+    let mut total_err = 0u32;
+    for i in 0..16 {
+        let p = i32::from(pixels[i * stride]);
+        let mut best_err = u32::MAX;
+        let mut best_idx = 0u64;
+        for (j, &val) in vals.iter().enumerate() {
+            let err = squarei(i32::from(val) - p) as u32;
+            if err < best_err {
+                best_err = err;
+                best_idx = j as u64;
+                if err == 0 {
+                    break;
+                }
+            }
+        }
+        total_err = total_err.wrapping_add(best_err);
+        sel_bits |= best_idx << (i * 3);
+    }
+    dst[0] = r0 as u8;
+    dst[1] = r1 as u8;
+    dst[2..].copy_from_slice(&sel_bits.to_le_bytes()[..6]);
+    total_err
+}
+
+/// Encodes a single signed `i8` channel (`[-128, 127]`) to `BC4_SNORM` (`RGTC1_SNORM`).
+/// `pixels` holds the 16 values `stride` elements apart.
+///
+/// # Panics
+///
+/// Panics if `stride * 15` overflows `usize` or `pixels.len() <= stride * 15`.
+pub fn encode_bc4s(dst: &mut [u8; 8], pixels: &[i8], stride: usize) {
+    let pixels = strided_window_16(pixels, stride);
+    let value = |i: usize| pixels[i * stride];
+
+    let mut min_v = value(0);
+    let mut max_v = min_v;
+    for i in 1..16 {
+        min_v = min_v.min(value(i));
+        max_v = max_v.max(value(i));
+    }
+
+    if min_v == max_v {
+        if min_v == -128 {
+            // Mode 6 (`r0 <= r1`) with selector 6 (`-128` sentinel) everywhere.
+            let mut sel_bits = 0u64;
+            for i in 0..16 {
+                sel_bits |= 6u64 << (i * 3);
+            }
+            dst[0] = (-127i8) as u8;
+            dst[1] = (-127i8) as u8;
+            dst[2..].copy_from_slice(&sel_bits.to_le_bytes()[..6]);
+        } else {
+            dst[0] = min_v as u8;
+            dst[1] = min_v as u8;
+            dst[2..].fill(0);
+        }
+        return;
+    }
+
+    let hi = max_v.max(-127);
+    let lo = min_v.max(-127);
+    if hi == lo {
+        // Every texel is `-128` or `-127`: Mode 6 with `[-127, -127]` encodes both exactly.
+        bc4s_pack_best_selectors(dst, -127, -127, pixels, stride);
+        return;
+    }
+
+    let mut dst8 = [0u8; 8];
+    let err8 = bc4s_pack_best_selectors(&mut dst8, hi, lo, pixels, stride);
+    if err8 == 0 || (min_v > -128 && max_v < 127) {
+        *dst = dst8;
+        return;
+    }
+
+    // Check Mode 6 (`r0 <= r1`) using interior non-sentinel bounds so `-128` and `127` can use
+    // selectors 6 and 7.
+    let mut int_min = 127i8;
+    let mut int_max = -127i8;
+    let mut any_interior = false;
+    for i in 0..16 {
+        let v = value(i);
+        if v > -128 && v < 127 {
+            int_min = int_min.min(v);
+            int_max = int_max.max(v);
+            any_interior = true;
+        }
+    }
+    let (m6_lo, m6_hi) = if any_interior {
+        (int_min, int_max)
+    } else {
+        (-127, 127)
+    };
+    let mut dst6 = [0u8; 8];
+    let err6 = bc4s_pack_best_selectors(&mut dst6, m6_lo, m6_hi, pixels, stride);
+    *dst = if err6 < err8 { dst6 } else { dst8 };
+}
+
+/// Encodes a single signed `i8` channel (`[-128, 127]`) to `BC4_SNORM`, searching endpoints
+/// within `search_rad` of the block's bounds in the modes `mode_flag` allows
+/// ([`BC4_USE_MODE8_FLAG`], [`BC4_USE_MODE6_FLAG`]). Returns the squared error of the chosen
+/// block.
+///
+/// # Panics
+///
+/// Panics if `stride * 15` overflows `usize` or `pixels.len() <= stride * 15`.
+#[allow(clippy::too_many_lines)]
+pub fn encode_bc4s_hq(
+    dst: &mut [u8; 8],
+    pixels: &[i8],
+    stride: usize,
+    search_rad: u32,
+    mode_flag: u32,
+    force_selectors: Option<&[u8; 16]>,
+) -> u32 {
+    let pixels = strided_window_16(pixels, stride);
+    if mode_flag & BC4_USE_ALL_MODES == 0 {
+        *dst = [0; 8];
+        return u32::MAX;
+    }
+    let value = |i: usize| pixels[i * stride];
+
+    let (mut min_val, mut max_val) = (127i8, -128i8);
+    for i in 0..16 {
+        let v = value(i);
+        min_val = min_val.min(v);
+        max_val = max_val.max(v);
+    }
+
+    if min_val == max_val && force_selectors.is_none() {
+        if min_val == -128 {
+            if mode_flag & BC4_USE_MODE6_FLAG != 0 {
+                let mut sel_bits = 0u64;
+                for i in 0..16 {
+                    sel_bits |= 6u64 << (i * 3);
+                }
+                dst[0] = (-127i8) as u8;
+                dst[1] = (-127i8) as u8;
+                dst[2..].copy_from_slice(&sel_bits.to_le_bytes()[..6]);
+                return 0;
+            }
+            *dst = [
+                (-126i8) as u8,
+                (-127i8) as u8,
+                0x49,
+                0x92,
+                0x24,
+                0x49,
+                0x92,
+                0x24,
+            ];
+            return 16;
+        }
+        if mode_flag & BC4_USE_MODE6_FLAG != 0 {
+            dst[0] = min_val as u8;
+            dst[1] = min_val as u8;
+            dst[2..].fill(0);
+        } else if min_val > -127 {
+            dst[0] = min_val as u8;
+            dst[1] = (min_val - 1) as u8;
+            dst[2..].fill(0);
+        } else {
+            *dst = [
+                (-126i8) as u8,
+                (-127i8) as u8,
+                0x49,
+                0x92,
+                0x24,
+                0x49,
+                0x92,
+                0x24,
+            ];
+        }
+        return 0;
+    }
+
+    *dst = [0; 8];
+    let mut best_err = u32::MAX;
+    let search_rad = search_rad.min(255) as i32;
+
+    let min_clamped = i32::from(min_val.max(-127));
+    let max_clamped = i32::from(max_val.max(-127));
+
+    let mut int_min = 127i8;
+    let mut int_max = -127i8;
+    let mut any_interior = false;
+    for i in 0..16 {
+        let v = value(i);
+        if v > -128 && v < 127 {
+            int_min = int_min.min(v);
+            int_max = int_max.max(v);
+            any_interior = true;
+        }
+    }
+
+    for mode in 0..2 {
+        if mode_flag & (1 << mode) == 0 {
+            continue;
+        }
+
+        let solid_clamped = min_clamped == max_clamped;
+        let mode_rad = if solid_clamped && mode == 0 {
+            search_rad.max(1)
+        } else {
+            search_rad
+        };
+
+        let base_pairs: [(i32, i32); 2] =
+            if mode == 1 && any_interior && (min_val == -128 || max_val == 127) {
+                [
+                    (min_clamped, max_clamped),
+                    (i32::from(int_min), i32::from(int_max)),
+                ]
+            } else {
+                [(min_clamped, max_clamped), (min_clamped, max_clamped)]
+            };
+        let pair_count = if base_pairs[0] == base_pairs[1] { 1 } else { 2 };
+
+        for &(base_lo, base_hi) in &base_pairs[..pair_count] {
+            for lo_delta in -mode_rad..=mode_rad {
+                for hi_delta in -mode_rad..=mode_rad {
+                    let mut endpoints = [
+                        clampi(base_hi.wrapping_add(hi_delta), -127, 127) as i8,
+                        clampi(base_lo.wrapping_add(lo_delta), -127, 127) as i8,
+                    ];
+
+                    if endpoints[0] == endpoints[1] && mode == 0 {
+                        continue;
+                    }
+                    if endpoints[0] == endpoints[1]
+                        && mode == 1
+                        && base_lo != base_hi
+                        && force_selectors.is_none()
+                    {
+                        continue;
+                    }
+
+                    let is_mode6 = endpoints[0] <= endpoints[1];
+                    if (mode == 0 && is_mode6) || (mode != 0 && !is_mode6) {
+                        endpoints.swap(0, 1);
+                    }
+
+                    let block_vals = bc4s_get_block_values(endpoints[0], endpoints[1]);
+
+                    let mut trial_err = 0u32;
+                    let mut trial_sels = [0u8; 16];
+                    if let Some(forced) = force_selectors {
+                        trial_sels = *forced;
+                        for i in 0..16 {
+                            trial_err = trial_err.wrapping_add(squarei(
+                                i32::from(block_vals[usize::from(forced[i]) & 7])
+                                    - i32::from(value(i)),
+                            )
+                                as u32);
+                        }
+                    } else {
+                        for i in 0..16 {
+                            let p = i32::from(value(i));
+                            let mut best_index_err = u32::MAX;
+                            let mut best_index = 0usize;
+                            for (j, &bv) in block_vals.iter().enumerate() {
+                                let err = squarei(i32::from(bv) - p) as u32;
+                                if err < best_index_err {
+                                    best_index_err = err;
+                                    best_index = j;
+                                    if err == 0 {
+                                        break;
+                                    }
+                                }
+                            }
+                            trial_err = trial_err.wrapping_add(best_index_err);
+                            if trial_err >= best_err {
+                                break;
+                            }
+                            trial_sels[i] = best_index as u8;
+                        }
+                    }
+
+                    if trial_err < best_err {
+                        best_err = trial_err;
+                        let mut sel_vals = 0u64;
+                        for i in 0..16 {
+                            sel_vals |= u64::from(trial_sels[i] & 7) << (i * 3);
+                        }
+                        dst[0] = endpoints[0] as u8;
+                        dst[1] = endpoints[1] as u8;
+                        dst[2..].copy_from_slice(&sel_vals.to_le_bytes()[..6]);
+                    }
+                }
+            }
+        }
+    }
+
+    best_err
+}
+
+/// Unpacks a `BC4_SNORM` (`RGTC1_SNORM`) block to 16 signed `i8` values, `stride` elements
+/// apart in `pixels`.
+///
+/// # Panics
+///
+/// Panics if `stride * 15` overflows `usize` or `pixels.len() <= stride * 15`.
+pub fn unpack_bc4s(block: &[u8; 8], pixels: &mut [i8], stride: usize) {
+    let pixels = strided_window_16_mut(pixels, stride);
+    let sel_values = bc4s_get_block_values(block[0] as i8, block[1] as i8);
+
+    let mut selector_bits = 0u64;
+    for (i, &byte) in block[2..].iter().enumerate() {
+        selector_bits |= u64::from(byte) << (i * 8);
+    }
+
+    for i in 0..16 {
+        pixels[i * stride] = sel_values[((selector_bits >> (i * 3)) & 7) as usize];
+    }
+}
+
+/// Encodes two signed `i8` channels (`[-128, 127]`) to `BC5_SNORM` (`RGTC2_SNORM`).
+///
+/// # Panics
+///
+/// Panics if `stride * 15` or `max(chan0, chan1) + stride * 15` overflows `usize`, or if
+/// `pixels.len() <= max(chan0, chan1) + stride * 15`.
+pub fn encode_bc5s(dst: &mut [u8; 16], pixels: &[i8], chan0: usize, chan1: usize, stride: usize) {
+    check_strided_2chan_16(pixels.len(), chan0, chan1, stride);
+    let (first, second) = halves_mut(dst);
+    encode_bc4s(first, &pixels[chan0..], stride);
+    encode_bc4s(second, &pixels[chan1..], stride);
+}
+
+/// Encodes two signed `i8` channels (`[-128, 127]`) to `BC5_SNORM` with [`encode_bc4s_hq`].
+///
+/// # Panics
+///
+/// Panics if `stride * 15` or `max(chan0, chan1) + stride * 15` overflows `usize`, or if
+/// `pixels.len() <= max(chan0, chan1) + stride * 15`.
+pub fn encode_bc5s_hq(
+    dst: &mut [u8; 16],
+    pixels: &[i8],
+    chan0: usize,
+    chan1: usize,
+    stride: usize,
+    alpha_search_rad: u32,
+    alpha_modes: u32,
+) {
+    check_strided_2chan_16(pixels.len(), chan0, chan1, stride);
+    let (first, second) = halves_mut(dst);
+    encode_bc4s_hq(
+        first,
+        &pixels[chan0..],
+        stride,
+        alpha_search_rad,
+        alpha_modes,
+        None,
+    );
+    encode_bc4s_hq(
+        second,
+        &pixels[chan1..],
+        stride,
+        alpha_search_rad,
+        alpha_modes,
+        None,
+    );
+}
+
+/// Unpacks a `BC5_SNORM` (`RGTC2_SNORM`) block into two signed `i8` channels of `pixels`.
+///
+/// # Panics
+///
+/// Panics if `stride * 15` or `max(chan0, chan1) + stride * 15` overflows `usize`, or if
+/// `pixels.len() <= max(chan0, chan1) + stride * 15`.
+pub fn unpack_bc5s(block: &[u8; 16], pixels: &mut [i8], chan0: usize, chan1: usize, stride: usize) {
+    check_strided_2chan_16(pixels.len(), chan0, chan1, stride);
+    let (first, second) = halves(block);
+    unpack_bc4s(first, &mut pixels[chan0..], stride);
+    unpack_bc4s(second, &mut pixels[chan1..], stride);
+}
+
+impl Rgbcx {
+    /// Encodes many 4x4 RGBA blocks to BC1 across all the machine's threads.
+    /// [`Rgbcx::encode_bc1_blocks_on`] takes the number of threads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is packed then.
+    pub fn encode_bc1_blocks(
+        &self,
+        level: u32,
+        blocks: &mut [[u8; 8]],
+        pixels: &[[Color32; 16]],
+        allow_3color: bool,
+        allow_transparent_texels_for_black: bool,
+    ) -> Result<(), LengthMismatch> {
+        self.encode_bc1_blocks_on(
+            0,
+            level,
+            blocks,
+            pixels,
+            allow_3color,
+            allow_transparent_texels_for_black,
+        )
+    }
+
+    /// [`Rgbcx::encode_bc1_blocks`] on a number of threads: 0 for all the machine has, 1 to stay
+    /// on the calling thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is packed then.
+    pub fn encode_bc1_blocks_on(
+        &self,
+        threads: u32,
+        level: u32,
+        blocks: &mut [[u8; 8]],
+        pixels: &[[Color32; 16]],
+        allow_3color: bool,
+        allow_transparent_texels_for_black: bool,
+    ) -> Result<(), LengthMismatch> {
+        LengthMismatch::check(blocks.len(), pixels.len())?;
+        parallel::for_each_run(blocks, pixels, threads, |blocks, pixels| {
+            for (block, pixel_block) in blocks.iter_mut().zip(pixels) {
+                self.encode_bc1(
+                    level,
+                    block,
+                    pixel_block,
+                    allow_3color,
+                    allow_transparent_texels_for_black,
+                    None,
+                );
+            }
+        });
+        Ok(())
+    }
+
+    /// Encodes many 4x4 RGBA blocks to BC1 with 1-bit punchthrough alpha across all the
+    /// machine's threads. [`Rgbcx::encode_bc1_alpha_blocks_on`] takes the number of threads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is packed then.
+    pub fn encode_bc1_alpha_blocks(
+        &self,
+        level: u32,
+        blocks: &mut [[u8; 8]],
+        pixels: &[[Color32; 16]],
+        alpha_threshold: u8,
+    ) -> Result<(), LengthMismatch> {
+        self.encode_bc1_alpha_blocks_on(0, level, blocks, pixels, alpha_threshold)
+    }
+
+    /// [`Rgbcx::encode_bc1_alpha_blocks`] on a number of threads: 0 for all the machine has, 1
+    /// to stay on the calling thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is packed then.
+    pub fn encode_bc1_alpha_blocks_on(
+        &self,
+        threads: u32,
+        level: u32,
+        blocks: &mut [[u8; 8]],
+        pixels: &[[Color32; 16]],
+        alpha_threshold: u8,
+    ) -> Result<(), LengthMismatch> {
+        LengthMismatch::check(blocks.len(), pixels.len())?;
+        parallel::for_each_run(blocks, pixels, threads, |blocks, pixels| {
+            for (block, pixel_block) in blocks.iter_mut().zip(pixels) {
+                self.encode_bc1_alpha(level, block, pixel_block, alpha_threshold);
+            }
+        });
+        Ok(())
+    }
+
+    /// Encodes many 4x4 RGBA blocks to BC3 across all the machine's threads.
+    /// [`Rgbcx::encode_bc3_blocks_on`] takes the number of threads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is packed then.
+    pub fn encode_bc3_blocks(
+        &self,
+        level: u32,
+        blocks: &mut [[u8; 16]],
+        pixels: &[[Color32; 16]],
+    ) -> Result<(), LengthMismatch> {
+        self.encode_bc3_blocks_on(0, level, blocks, pixels)
+    }
+
+    /// [`Rgbcx::encode_bc3_blocks`] on a number of threads: 0 for all the machine has, 1 to stay
+    /// on the calling thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is packed then.
+    pub fn encode_bc3_blocks_on(
+        &self,
+        threads: u32,
+        level: u32,
+        blocks: &mut [[u8; 16]],
+        pixels: &[[Color32; 16]],
+    ) -> Result<(), LengthMismatch> {
+        LengthMismatch::check(blocks.len(), pixels.len())?;
+        parallel::for_each_run(blocks, pixels, threads, |blocks, pixels| {
+            for (block, pixel_block) in blocks.iter_mut().zip(pixels) {
+                self.encode_bc3(level, block, pixel_block);
+            }
+        });
+        Ok(())
+    }
+
+    /// Encodes many 4x4 RGBA blocks to BC3 with [`Rgbcx::encode_bc3_hq`] across all the
+    /// machine's threads. [`Rgbcx::encode_bc3_hq_blocks_on`] takes the number of threads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is packed then.
+    pub fn encode_bc3_hq_blocks(
+        &self,
+        level: u32,
+        blocks: &mut [[u8; 16]],
+        pixels: &[[Color32; 16]],
+        alpha_search_rad: u32,
+        alpha_modes: u32,
+    ) -> Result<(), LengthMismatch> {
+        self.encode_bc3_hq_blocks_on(0, level, blocks, pixels, alpha_search_rad, alpha_modes)
+    }
+
+    /// [`Rgbcx::encode_bc3_hq_blocks`] on a number of threads: 0 for all the machine has, 1 to
+    /// stay on the calling thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is packed then.
+    pub fn encode_bc3_hq_blocks_on(
+        &self,
+        threads: u32,
+        level: u32,
+        blocks: &mut [[u8; 16]],
+        pixels: &[[Color32; 16]],
+        alpha_search_rad: u32,
+        alpha_modes: u32,
+    ) -> Result<(), LengthMismatch> {
+        LengthMismatch::check(blocks.len(), pixels.len())?;
+        parallel::for_each_run(blocks, pixels, threads, |blocks, pixels| {
+            for (block, pixel_block) in blocks.iter_mut().zip(pixels) {
+                self.encode_bc3_hq(level, block, pixel_block, alpha_search_rad, alpha_modes);
+            }
+        });
+        Ok(())
+    }
+}
+
+/// Encodes many 16-texel single-channel blocks to BC4 across all the machine's threads.
+/// [`encode_bc4_blocks_on`] takes the number of threads.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is packed then.
+pub fn encode_bc4_blocks(
+    blocks: &mut [[u8; 8]],
+    pixels: &[[u8; 16]],
+) -> Result<(), LengthMismatch> {
+    encode_bc4_blocks_on(0, blocks, pixels)
+}
+
+/// [`encode_bc4_blocks`] on a number of threads: 0 for all the machine has, 1 to stay on the
+/// calling thread.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is packed then.
+pub fn encode_bc4_blocks_on(
+    threads: u32,
+    blocks: &mut [[u8; 8]],
+    pixels: &[[u8; 16]],
+) -> Result<(), LengthMismatch> {
+    LengthMismatch::check(blocks.len(), pixels.len())?;
+    parallel::for_each_run(blocks, pixels, threads, |blocks, pixels| {
+        for (block, pixel_block) in blocks.iter_mut().zip(pixels) {
+            encode_bc4(block, pixel_block, 1);
+        }
+    });
+    Ok(())
+}
+
+/// Encodes many 16-texel single-channel blocks to BC4 with [`encode_bc4_hq`] across all the
+/// machine's threads. [`encode_bc4_hq_blocks_on`] takes the number of threads.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is packed then.
+pub fn encode_bc4_hq_blocks(
+    blocks: &mut [[u8; 8]],
+    pixels: &[[u8; 16]],
+    search_rad: u32,
+    mode_flag: u32,
+) -> Result<(), LengthMismatch> {
+    encode_bc4_hq_blocks_on(0, blocks, pixels, search_rad, mode_flag)
+}
+
+/// [`encode_bc4_hq_blocks`] on a number of threads: 0 for all the machine has, 1 to stay on
+/// the calling thread.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is packed then.
+pub fn encode_bc4_hq_blocks_on(
+    threads: u32,
+    blocks: &mut [[u8; 8]],
+    pixels: &[[u8; 16]],
+    search_rad: u32,
+    mode_flag: u32,
+) -> Result<(), LengthMismatch> {
+    LengthMismatch::check(blocks.len(), pixels.len())?;
+    parallel::for_each_run(blocks, pixels, threads, |blocks, pixels| {
+        for (block, pixel_block) in blocks.iter_mut().zip(pixels) {
+            encode_bc4_hq(block, pixel_block, 1, search_rad, mode_flag, None);
+        }
+    });
+    Ok(())
+}
+
+/// Encodes many 16-texel two-channel blocks to BC5 across all the machine's threads.
+/// [`encode_bc5_blocks_on`] takes the number of threads.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is packed then.
+pub fn encode_bc5_blocks(
+    blocks: &mut [[u8; 16]],
+    pixels: &[[[u8; 2]; 16]],
+) -> Result<(), LengthMismatch> {
+    encode_bc5_blocks_on(0, blocks, pixels)
+}
+
+/// [`encode_bc5_blocks`] on a number of threads: 0 for all the machine has, 1 to stay on the
+/// calling thread.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is packed then.
+pub fn encode_bc5_blocks_on(
+    threads: u32,
+    blocks: &mut [[u8; 16]],
+    pixels: &[[[u8; 2]; 16]],
+) -> Result<(), LengthMismatch> {
+    LengthMismatch::check(blocks.len(), pixels.len())?;
+    parallel::for_each_run(blocks, pixels, threads, |blocks, pixels| {
+        for (block, pixel_block) in blocks.iter_mut().zip(pixels) {
+            encode_bc5(block, pixel_block.as_flattened(), 0, 1, 2);
+        }
+    });
+    Ok(())
+}
+
+/// Encodes many 16-texel two-channel blocks to BC5 with [`encode_bc5_hq`] across all the
+/// machine's threads. [`encode_bc5_hq_blocks_on`] takes the number of threads.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is packed then.
+pub fn encode_bc5_hq_blocks(
+    blocks: &mut [[u8; 16]],
+    pixels: &[[[u8; 2]; 16]],
+    alpha_search_rad: u32,
+    alpha_modes: u32,
+) -> Result<(), LengthMismatch> {
+    encode_bc5_hq_blocks_on(0, blocks, pixels, alpha_search_rad, alpha_modes)
+}
+
+/// [`encode_bc5_hq_blocks`] on a number of threads: 0 for all the machine has, 1 to stay on
+/// the calling thread.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is packed then.
+pub fn encode_bc5_hq_blocks_on(
+    threads: u32,
+    blocks: &mut [[u8; 16]],
+    pixels: &[[[u8; 2]; 16]],
+    alpha_search_rad: u32,
+    alpha_modes: u32,
+) -> Result<(), LengthMismatch> {
+    LengthMismatch::check(blocks.len(), pixels.len())?;
+    parallel::for_each_run(blocks, pixels, threads, |blocks, pixels| {
+        for (block, pixel_block) in blocks.iter_mut().zip(pixels) {
+            encode_bc5_hq(
+                block,
+                pixel_block.as_flattened(),
+                0,
+                1,
+                2,
+                alpha_search_rad,
+                alpha_modes,
+            );
+        }
+    });
+    Ok(())
+}
+
+/// Encodes many 16-texel signed single-channel blocks to `BC4_SNORM` across all the machine's
+/// threads. [`encode_bc4s_blocks_on`] takes the number of threads.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is packed then.
+pub fn encode_bc4s_blocks(
+    blocks: &mut [[u8; 8]],
+    pixels: &[[i8; 16]],
+) -> Result<(), LengthMismatch> {
+    encode_bc4s_blocks_on(0, blocks, pixels)
+}
+
+/// [`encode_bc4s_blocks`] on a number of threads: 0 for all the machine has, 1 to stay on the
+/// calling thread.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is packed then.
+pub fn encode_bc4s_blocks_on(
+    threads: u32,
+    blocks: &mut [[u8; 8]],
+    pixels: &[[i8; 16]],
+) -> Result<(), LengthMismatch> {
+    LengthMismatch::check(blocks.len(), pixels.len())?;
+    parallel::for_each_run(blocks, pixels, threads, |blocks, pixels| {
+        for (block, pixel_block) in blocks.iter_mut().zip(pixels) {
+            encode_bc4s(block, pixel_block, 1);
+        }
+    });
+    Ok(())
+}
+
+/// Encodes many 16-texel signed single-channel blocks to `BC4_SNORM` with [`encode_bc4s_hq`]
+/// across all the machine's threads. [`encode_bc4s_hq_blocks_on`] takes the number of threads.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is packed then.
+pub fn encode_bc4s_hq_blocks(
+    blocks: &mut [[u8; 8]],
+    pixels: &[[i8; 16]],
+    search_rad: u32,
+    mode_flag: u32,
+) -> Result<(), LengthMismatch> {
+    encode_bc4s_hq_blocks_on(0, blocks, pixels, search_rad, mode_flag)
+}
+
+/// [`encode_bc4s_hq_blocks`] on a number of threads: 0 for all the machine has, 1 to stay on
+/// the calling thread.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is packed then.
+pub fn encode_bc4s_hq_blocks_on(
+    threads: u32,
+    blocks: &mut [[u8; 8]],
+    pixels: &[[i8; 16]],
+    search_rad: u32,
+    mode_flag: u32,
+) -> Result<(), LengthMismatch> {
+    LengthMismatch::check(blocks.len(), pixels.len())?;
+    parallel::for_each_run(blocks, pixels, threads, |blocks, pixels| {
+        for (block, pixel_block) in blocks.iter_mut().zip(pixels) {
+            encode_bc4s_hq(block, pixel_block, 1, search_rad, mode_flag, None);
+        }
+    });
+    Ok(())
+}
+
+/// Encodes many 16-texel signed two-channel blocks to `BC5_SNORM` across all the machine's
+/// threads. [`encode_bc5s_blocks_on`] takes the number of threads.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is packed then.
+pub fn encode_bc5s_blocks(
+    blocks: &mut [[u8; 16]],
+    pixels: &[[[i8; 2]; 16]],
+) -> Result<(), LengthMismatch> {
+    encode_bc5s_blocks_on(0, blocks, pixels)
+}
+
+/// [`encode_bc5s_blocks`] on a number of threads: 0 for all the machine has, 1 to stay on the
+/// calling thread.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is packed then.
+pub fn encode_bc5s_blocks_on(
+    threads: u32,
+    blocks: &mut [[u8; 16]],
+    pixels: &[[[i8; 2]; 16]],
+) -> Result<(), LengthMismatch> {
+    LengthMismatch::check(blocks.len(), pixels.len())?;
+    parallel::for_each_run(blocks, pixels, threads, |blocks, pixels| {
+        for (block, pixel_block) in blocks.iter_mut().zip(pixels) {
+            encode_bc5s(block, pixel_block.as_flattened(), 0, 1, 2);
+        }
+    });
+    Ok(())
+}
+
+/// Encodes many 16-texel signed two-channel blocks to `BC5_SNORM` with [`encode_bc5s_hq`]
+/// across all the machine's threads. [`encode_bc5s_hq_blocks_on`] takes the number of threads.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is packed then.
+pub fn encode_bc5s_hq_blocks(
+    blocks: &mut [[u8; 16]],
+    pixels: &[[[i8; 2]; 16]],
+    alpha_search_rad: u32,
+    alpha_modes: u32,
+) -> Result<(), LengthMismatch> {
+    encode_bc5s_hq_blocks_on(0, blocks, pixels, alpha_search_rad, alpha_modes)
+}
+
+/// [`encode_bc5s_hq_blocks`] on a number of threads: 0 for all the machine has, 1 to stay on
+/// the calling thread.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is packed then.
+pub fn encode_bc5s_hq_blocks_on(
+    threads: u32,
+    blocks: &mut [[u8; 16]],
+    pixels: &[[[i8; 2]; 16]],
+    alpha_search_rad: u32,
+    alpha_modes: u32,
+) -> Result<(), LengthMismatch> {
+    LengthMismatch::check(blocks.len(), pixels.len())?;
+    parallel::for_each_run(blocks, pixels, threads, |blocks, pixels| {
+        for (block, pixel_block) in blocks.iter_mut().zip(pixels) {
+            encode_bc5s_hq(
+                block,
+                pixel_block.as_flattened(),
+                0,
+                1,
+                2,
+                alpha_search_rad,
+                alpha_modes,
+            );
+        }
+    });
+    Ok(())
+}
+
+/// Unpacks many BC1 blocks to sets of 16 RGBA pixels across all the machine's threads,
+/// returning `Ok(true)` if any block used 3-colour punchthrough alpha mode.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is unpacked then.
+pub fn unpack_bc1_blocks(
+    blocks: &[[u8; 8]],
+    pixels: &mut [[Color32; 16]],
+    set_alpha: bool,
+    mode: Bc1ApproxMode,
+) -> Result<bool, LengthMismatch> {
+    unpack_bc1_blocks_on(0, blocks, pixels, set_alpha, mode)
+}
+
+/// [`unpack_bc1_blocks`] on a number of threads: 0 for all the machine has, 1 to stay on the
+/// calling thread.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is unpacked then.
+pub fn unpack_bc1_blocks_on(
+    threads: u32,
+    blocks: &[[u8; 8]],
+    pixels: &mut [[Color32; 16]],
+    set_alpha: bool,
+    mode: Bc1ApproxMode,
+) -> Result<bool, LengthMismatch> {
+    LengthMismatch::check(blocks.len(), pixels.len())?;
+    let any_punchthrough = std::sync::atomic::AtomicBool::new(false);
+    parallel::for_each_run(pixels, blocks, threads, |pixels, blocks| {
+        let mut run_punchthrough = false;
+        for (pixel_block, block) in pixels.iter_mut().zip(blocks) {
+            run_punchthrough |= unpack_bc1(block, pixel_block, set_alpha, mode);
+        }
+        if run_punchthrough {
+            any_punchthrough.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    Ok(any_punchthrough.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Unpacks many BC3 blocks to sets of 16 RGBA pixels across all the machine's threads,
+/// returning `Ok(false)` if any block used 3-colour punchthrough alpha mode.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is unpacked then.
+pub fn unpack_bc3_blocks(
+    blocks: &[[u8; 16]],
+    pixels: &mut [[Color32; 16]],
+    mode: Bc1ApproxMode,
+) -> Result<bool, LengthMismatch> {
+    unpack_bc3_blocks_on(0, blocks, pixels, mode)
+}
+
+/// [`unpack_bc3_blocks`] on a number of threads: 0 for all the machine has, 1 to stay on the
+/// calling thread.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is unpacked then.
+pub fn unpack_bc3_blocks_on(
+    threads: u32,
+    blocks: &[[u8; 16]],
+    pixels: &mut [[Color32; 16]],
+    mode: Bc1ApproxMode,
+) -> Result<bool, LengthMismatch> {
+    LengthMismatch::check(blocks.len(), pixels.len())?;
+    let all_ok = std::sync::atomic::AtomicBool::new(true);
+    parallel::for_each_run(pixels, blocks, threads, |pixels, blocks| {
+        let mut run_ok = true;
+        for (pixel_block, block) in pixels.iter_mut().zip(blocks) {
+            run_ok &= unpack_bc3(block, pixel_block, mode);
+        }
+        if !run_ok {
+            all_ok.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    Ok(all_ok.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Unpacks many BC4 blocks to 16-texel single-channel arrays across all the machine's threads.
+/// [`unpack_bc4_blocks_on`] takes the number of threads.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is unpacked then.
+pub fn unpack_bc4_blocks(
+    blocks: &[[u8; 8]],
+    pixels: &mut [[u8; 16]],
+) -> Result<(), LengthMismatch> {
+    unpack_bc4_blocks_on(0, blocks, pixels)
+}
+
+/// [`unpack_bc4_blocks`] on a number of threads: 0 for all the machine has, 1 to stay on the
+/// calling thread.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is unpacked then.
+pub fn unpack_bc4_blocks_on(
+    threads: u32,
+    blocks: &[[u8; 8]],
+    pixels: &mut [[u8; 16]],
+) -> Result<(), LengthMismatch> {
+    LengthMismatch::check(blocks.len(), pixels.len())?;
+    parallel::for_each_run(pixels, blocks, threads, |pixels, blocks| {
+        for (pixel_block, block) in pixels.iter_mut().zip(blocks) {
+            unpack_bc4(block, pixel_block, 1);
+        }
+    });
+    Ok(())
+}
+
+/// Unpacks many BC5 blocks to 16-texel two-channel arrays across all the machine's threads.
+/// [`unpack_bc5_blocks_on`] takes the number of threads.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is unpacked then.
+pub fn unpack_bc5_blocks(
+    blocks: &[[u8; 16]],
+    pixels: &mut [[[u8; 2]; 16]],
+) -> Result<(), LengthMismatch> {
+    unpack_bc5_blocks_on(0, blocks, pixels)
+}
+
+/// [`unpack_bc5_blocks`] on a number of threads: 0 for all the machine has, 1 to stay on the
+/// calling thread.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is unpacked then.
+pub fn unpack_bc5_blocks_on(
+    threads: u32,
+    blocks: &[[u8; 16]],
+    pixels: &mut [[[u8; 2]; 16]],
+) -> Result<(), LengthMismatch> {
+    LengthMismatch::check(blocks.len(), pixels.len())?;
+    parallel::for_each_run(pixels, blocks, threads, |pixels, blocks| {
+        for (pixel_block, block) in pixels.iter_mut().zip(blocks) {
+            unpack_bc5(block, pixel_block.as_flattened_mut(), 0, 1, 2);
+        }
+    });
+    Ok(())
+}
+
+/// Unpacks many `BC4_SNORM` blocks to 16-texel signed `i8` arrays across all the machine's
+/// threads. [`unpack_bc4s_blocks_on`] takes the number of threads.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is unpacked then.
+pub fn unpack_bc4s_blocks(
+    blocks: &[[u8; 8]],
+    pixels: &mut [[i8; 16]],
+) -> Result<(), LengthMismatch> {
+    unpack_bc4s_blocks_on(0, blocks, pixels)
+}
+
+/// [`unpack_bc4s_blocks`] on a number of threads: 0 for all the machine has, 1 to stay on the
+/// calling thread.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is unpacked then.
+pub fn unpack_bc4s_blocks_on(
+    threads: u32,
+    blocks: &[[u8; 8]],
+    pixels: &mut [[i8; 16]],
+) -> Result<(), LengthMismatch> {
+    LengthMismatch::check(blocks.len(), pixels.len())?;
+    parallel::for_each_run(pixels, blocks, threads, |pixels, blocks| {
+        for (pixel_block, block) in pixels.iter_mut().zip(blocks) {
+            unpack_bc4s(block, pixel_block, 1);
+        }
+    });
+    Ok(())
+}
+
+/// Unpacks many `BC5_SNORM` blocks to 16-texel signed two-channel arrays across all the
+/// machine's threads. [`unpack_bc5s_blocks_on`] takes the number of threads.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is unpacked then.
+pub fn unpack_bc5s_blocks(
+    blocks: &[[u8; 16]],
+    pixels: &mut [[[i8; 2]; 16]],
+) -> Result<(), LengthMismatch> {
+    unpack_bc5s_blocks_on(0, blocks, pixels)
+}
+
+/// [`unpack_bc5s_blocks`] on a number of threads: 0 for all the machine has, 1 to stay on the
+/// calling thread.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is unpacked then.
+pub fn unpack_bc5s_blocks_on(
+    threads: u32,
+    blocks: &[[u8; 16]],
+    pixels: &mut [[[i8; 2]; 16]],
+) -> Result<(), LengthMismatch> {
+    LengthMismatch::check(blocks.len(), pixels.len())?;
+    parallel::for_each_run(pixels, blocks, threads, |pixels, blocks| {
+        for (pixel_block, block) in pixels.iter_mut().zip(blocks) {
+            unpack_bc5s(block, pixel_block.as_flattened_mut(), 0, 1, 2);
+        }
+    });
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3347,5 +4934,467 @@ mod tests {
         let mut two = [0u8; 64];
         unpack_bc5(&block, &mut two, 0, 1, 4);
         assert!((0..16).all(|i| two[i * 4] == 200 && two[i * 4 + 1] == source[i][3]));
+    }
+
+    #[test]
+    fn rgbcx_is_copy_debug_and_approx_mode_is_hash() {
+        use std::collections::HashSet;
+
+        let encoder = Rgbcx::new(Bc1ApproxMode::NVidia);
+        let copy = encoder;
+        assert_eq!(encoder.approx_mode(), copy.approx_mode());
+        assert!(format!("{encoder:?}").contains("NVidia"));
+        assert_eq!(
+            std::mem::size_of::<Rgbcx>(),
+            std::mem::size_of::<usize>() * 2
+        );
+
+        let mut set = HashSet::new();
+        set.insert(Bc1ApproxMode::Ideal);
+        set.insert(Bc1ApproxMode::NVidia);
+        set.insert(Bc1ApproxMode::Amd);
+        set.insert(Bc1ApproxMode::IdealRound4);
+        assert_eq!(set.len(), 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "stride * 15 overflows usize")]
+    fn encode_bc4_rejects_wrapping_stride() {
+        let mut dst = [0u8; 8];
+        let pixels = [0u8; 64];
+        encode_bc4(&mut dst, &pixels, (usize::MAX / 15) + 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "too short for 16 values")]
+    fn unpack_bc4_rejects_short_slice() {
+        let block = [0u8; 8];
+        let mut pixels = [0u8; 60];
+        unpack_bc4(&block, &mut pixels, 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "too short for channels")]
+    fn unpack_bc5_checks_both_channels_before_writing() {
+        let block = [255u8; 16];
+        let mut pixels = [0u8; 62];
+        // chan0 (0 + 60 = 60 < 62) would fit, but chan1 (2 + 60 = 62 >= 62) does not.
+        unpack_bc5(&block, &mut pixels, 0, 2, 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "stride * 15 overflows usize")]
+    fn encode_bc4s_rejects_wrapping_stride() {
+        let mut dst = [0u8; 8];
+        let pixels = [0i8; 64];
+        encode_bc4s(&mut dst, &pixels, (usize::MAX / 15) + 1);
+    }
+
+    #[test]
+    fn encode_bc4_hq_handles_extreme_search_rad_zero_modes_and_unmasked_selectors() {
+        let mut ramp = [0u8; 16];
+        for (i, v) in ramp.iter_mut().enumerate() {
+            *v = (i as u8) * 17;
+        }
+
+        // `mode_flag & 3 == 0` initializes `dst` and returns `u32::MAX` on both solid and ramp.
+        let mut dst = [0xAAu8; 8];
+        assert_eq!(encode_bc4_hq(&mut dst, &ramp, 1, 3, 0, None), u32::MAX);
+        assert_eq!(dst, [0u8; 8]);
+
+        let mut dst_solid = [0xAAu8; 8];
+        assert_eq!(
+            encode_bc4_hq(&mut dst_solid, &[42u8; 16], 1, 3, 0, None),
+            u32::MAX
+        );
+        assert_eq!(dst_solid, [0u8; 8]);
+
+        // `search_rad = 0x8000_0000` (which used to wrap to `i32::MIN` and panic `-search_rad`)
+        // and `u32::MAX` clamp cleanly to `255`.
+        let mut out_min = [0u8; 8];
+        let err = encode_bc4_hq(&mut out_min, &ramp, 1, 0x8000_0000, BC4_USE_ALL_MODES, None);
+        assert!(err < 2500);
+        let mut out_max = [0u8; 8];
+        assert_eq!(
+            encode_bc4_hq(&mut out_max, &ramp, 1, u32::MAX, BC4_USE_ALL_MODES, None),
+            err
+        );
+        assert_eq!(out_min, out_max);
+
+        // Unmasked forced selectors (`> 7`) are masked `& 7` without corrupting adjacent bits.
+        let unmasked = [0xFFu8, 8, 9, 10, 11, 12, 13, 14, 15, 0xFE, 0, 1, 2, 3, 4, 5];
+        let masked = unmasked.map(|s| s & 7);
+        let (mut a, mut b) = ([0u8; 8], [0u8; 8]);
+        let err_a = encode_bc4_hq(&mut a, &ramp, 1, 2, BC4_USE_ALL_MODES, Some(&unmasked));
+        let err_b = encode_bc4_hq(&mut b, &ramp, 1, 2, BC4_USE_ALL_MODES, Some(&masked));
+        assert_eq!(err_a, err_b);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn force_selectors_are_honored_on_solid_bc1_and_bc4_blocks() {
+        const SEL_TRANS: [u8; 4] = [0, 2, 3, 1];
+        let encoder = Rgbcx::default();
+        let forced_bc1: [u8; 16] = [0, 1, 2, 3, 3, 2, 1, 0, 0, 2, 1, 3, 2, 0, 3, 1];
+        let unmasked_bc1 = forced_bc1.map(|s| s | 0xFC);
+
+        for level in [0, 4, 10, 18] {
+            for solid in [[0u8, 0, 0, 255], [120, 180, 60, 255], [255, 255, 255, 255]] {
+                let (mut block_a, mut block_b) = ([0u8; 8], [0u8; 8]);
+                encoder.encode_bc1(
+                    level,
+                    &mut block_a,
+                    &[solid; 16],
+                    false,
+                    false,
+                    Some(&forced_bc1),
+                );
+                encoder.encode_bc1(
+                    level,
+                    &mut block_b,
+                    &[solid; 16],
+                    false,
+                    false,
+                    Some(&unmasked_bc1),
+                );
+                assert_eq!(block_a, block_b);
+
+                // Extract stored 2-bit selectors: either direct `SEL_TRANS` or `^ 0x55` if swapped.
+                let mut expected_direct = [0u8; 4];
+                let mut expected_inv = [0u8; 4];
+                for row in 0..4 {
+                    let mut byte = 0u8;
+                    for col in 0..4 {
+                        byte |= SEL_TRANS[usize::from(forced_bc1[row * 4 + col])] << (col * 2);
+                    }
+                    expected_direct[row] = byte;
+                    expected_inv[row] = byte ^ 0x55;
+                }
+                assert!(
+                    block_a[4..8] == expected_direct || block_a[4..8] == expected_inv,
+                    "level {level}, solid {solid:?}, got {:?}",
+                    &block_a[4..8]
+                );
+            }
+        }
+
+        // Solid BC4 HQ block with forced selectors in Mode 6 and Mode 8 (even with search_rad = 0).
+        let forced_bc4: [u8; 16] = [0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 1, 2, 3, 4];
+        let mut expected_sel_bits = 0u64;
+        for (i, &s) in forced_bc4.iter().enumerate() {
+            expected_sel_bits |= u64::from(s) << (i * 3);
+        }
+        let expected_bytes = &expected_sel_bits.to_le_bytes()[..6];
+
+        for mode_flag in [BC4_USE_MODE6_FLAG, BC4_USE_MODE8_FLAG, BC4_USE_ALL_MODES] {
+            let mut block = [0u8; 8];
+            let err = encode_bc4_hq(&mut block, &[100u8; 16], 1, 0, mode_flag, Some(&forced_bc4));
+            assert!(err < u32::MAX);
+            assert_eq!(&block[2..], expected_bytes);
+        }
+    }
+
+    #[test]
+    fn bc4s_and_bc5s_round_trip_signed_texels_and_sentinels() {
+        // Exact 8-step ramp from 126 down to -126 (`step = 36`): `126, 90, 54, 18, -18, -54, -90, -126`.
+        let mut ramp8 = [0i8; 16];
+        for (i, v) in ramp8.iter_mut().enumerate() {
+            *v = (126 - (i as i32 % 8) * 36) as i8;
+        }
+        let mut block = [0u8; 8];
+        encode_bc4s(&mut block, &ramp8, 1);
+        let mut unpacked = [0i8; 16];
+        unpack_bc4s(&block, &mut unpacked, 1);
+        assert_eq!(unpacked, ramp8);
+
+        let mut block_hq = [0u8; 8];
+        assert_eq!(
+            encode_bc4s_hq(
+                &mut block_hq,
+                &ramp8,
+                1,
+                BC4_DEFAULT_SEARCH_RAD,
+                BC4_USE_ALL_MODES,
+                None,
+            ),
+            0
+        );
+        unpack_bc4s(&block_hq, &mut unpacked, 1);
+        assert_eq!(unpacked, ramp8);
+
+        // Solids at extremes `-128`, `-127`, `0`, `127`.
+        for solid in [-128i8, -127, 0, 127] {
+            encode_bc4s(&mut block, &[solid; 16], 1);
+            unpack_bc4s(&block, &mut unpacked, 1);
+            assert_eq!(unpacked, [solid; 16], "solid {solid}");
+
+            assert_eq!(
+                encode_bc4s_hq(&mut block_hq, &[solid; 16], 1, 3, BC4_USE_ALL_MODES, None),
+                0
+            );
+            unpack_bc4s(&block_hq, &mut unpacked, 1);
+            assert_eq!(unpacked, [solid; 16], "hq solid {solid}");
+        }
+
+        // Mode 6 block mixing `-128`, `127`, and 6 exact interior steps `-50, -30, -10, 10, 30, 50`.
+        let mixed_mode6: [i8; 16] = [
+            -128, 127, -50, -30, -10, 10, 30, 50, -128, 127, -50, 50, -30, 30, -10, 10,
+        ];
+        encode_bc4s(&mut block, &mixed_mode6, 1);
+        unpack_bc4s(&block, &mut unpacked, 1);
+        assert_eq!(unpacked, mixed_mode6);
+
+        assert_eq!(
+            encode_bc4s_hq(
+                &mut block_hq,
+                &mixed_mode6,
+                1,
+                BC4_DEFAULT_SEARCH_RAD,
+                BC4_USE_ALL_MODES,
+                None,
+            ),
+            0
+        );
+        unpack_bc4s(&block_hq, &mut unpacked, 1);
+        assert_eq!(unpacked, mixed_mode6);
+
+        // Endpoint `-128` clamping per RGTC SNORM spec: `[-127, -128]` has `r0 > r1` (Mode 8)
+        // with both endpoints clamped to `-127`.
+        let raw_endpoint_minus_128 = [
+            (-127i8) as u8,
+            (-128i8) as u8,
+            0xFF,
+            0xFF,
+            0xFF,
+            0xFF,
+            0xFF,
+            0xFF,
+        ];
+        unpack_bc4s(&raw_endpoint_minus_128, &mut unpacked, 1);
+        assert_eq!(unpacked, [-127i8; 16]);
+
+        // BC5S two-channel interleaving.
+        let mut rg = [0i8; 64];
+        for i in 0..16 {
+            rg[i * 4] = ramp8[i];
+            rg[i * 4 + 1] = mixed_mode6[i];
+        }
+        let mut bc5s = [0u8; 16];
+        encode_bc5s(&mut bc5s, &rg, 0, 1, 4);
+        let mut rg_back = [0i8; 64];
+        unpack_bc5s(&bc5s, &mut rg_back, 0, 1, 4);
+        for i in 0..16 {
+            assert_eq!(rg_back[i * 4], ramp8[i]);
+            assert_eq!(rg_back[i * 4 + 1], mixed_mode6[i]);
+        }
+
+        let mut bc5s_hq = [0u8; 16];
+        encode_bc5s_hq(
+            &mut bc5s_hq,
+            &rg,
+            0,
+            1,
+            4,
+            BC4_DEFAULT_SEARCH_RAD,
+            BC4_USE_ALL_MODES,
+        );
+        rg_back.fill(0);
+        unpack_bc5s(&bc5s_hq, &mut rg_back, 0, 1, 4);
+        for i in 0..16 {
+            assert_eq!(rg_back[i * 4], ramp8[i]);
+            assert_eq!(rg_back[i * 4 + 1], mixed_mode6[i]);
+        }
+    }
+
+    #[test]
+    fn encode_bc1_alpha_preserves_punchthrough_mask_and_opaque_colors() {
+        for mode in [
+            Bc1ApproxMode::Ideal,
+            Bc1ApproxMode::NVidia,
+            Bc1ApproxMode::Amd,
+            Bc1ApproxMode::IdealRound4,
+        ] {
+            let encoder = Rgbcx::new(mode);
+
+            // 1. Fully transparent block -> 3-colour mode, all `[0, 0, 0, 0]`.
+            let transparent = [[200u8, 100, 50, 40]; 16];
+            let mut block = [0u8; 8];
+            encoder.encode_bc1_alpha(18, &mut block, &transparent, 128);
+            let mut out = [[0u8; 4]; 16];
+            assert!(unpack_bc1(&block, &mut out, true, mode));
+            assert_eq!(out, [[0u8, 0, 0, 0]; 16]);
+
+            // 2. Fully opaque block with pitch-black pixels -> MUST keep alpha = 255 on black!
+            let mut opaque_with_black = [[255u8, 255, 255, 255]; 16];
+            opaque_with_black[0] = [0, 0, 0, 255];
+            opaque_with_black[5] = [1, 1, 1, 200];
+            encoder.encode_bc1_alpha(18, &mut block, &opaque_with_black, 128);
+            unpack_bc1(&block, &mut out, true, mode);
+            for (i, p) in out.iter().enumerate() {
+                assert_eq!(p[3], 255, "opaque pixel {i} lost alpha: {p:?}");
+            }
+
+            // 3. Mixed transparent + 3 collinear opaque colours (endpoint, midpoint, endpoint).
+            let mut three_col = [[0u8; 4]; 16];
+            for (i, p) in three_col.iter_mut().enumerate() {
+                *p = match i % 4 {
+                    0 => [200, 100, 50, 40],
+                    1 => [0, 0, 255, 255],
+                    2 => [127, 0, 127, 200],
+                    _ => [255, 0, 0, 255],
+                };
+            }
+            encoder.encode_bc1_alpha(10, &mut block, &three_col, 128);
+            assert!(unpack_bc1(&block, &mut out, true, mode));
+            for i in 0..16 {
+                if three_col[i][3] < 128 {
+                    assert_eq!(out[i], [0, 0, 0, 0]);
+                } else {
+                    assert_eq!(out[i][3], 255);
+                    for c in 0..3 {
+                        assert!(
+                            (i32::from(out[i][c]) - i32::from(three_col[i][c])).abs() <= 4,
+                            "mode {mode:?} texel {i}: {:?} vs {:?}",
+                            out[i],
+                            three_col[i]
+                        );
+                    }
+                }
+            }
+
+            // 4. Mixed transparent + wide opaque gradient across levels.
+            let mut mixed = [[0u8; 4]; 16];
+            for (i, p) in mixed.iter_mut().enumerate() {
+                let alpha = if i % 3 == 0 { 60 } else { 220 };
+                *p = [(i as u8) * 16, 240 - (i as u8) * 12, 80, alpha];
+            }
+            for level in [0, 3, 10, 18] {
+                encoder.encode_bc1_alpha(level, &mut block, &mixed, 128);
+                assert!(unpack_bc1(&block, &mut out, true, mode));
+                for i in 0..16 {
+                    if mixed[i][3] < 128 {
+                        assert_eq!(out[i], [0, 0, 0, 0], "transparent texel {i}");
+                    } else {
+                        assert_eq!(out[i][3], 255, "opaque texel {i}");
+                        for c in 0..3 {
+                            assert!(
+                                (i32::from(out[i][c]) - i32::from(mixed[i][c])).abs() <= 40,
+                                "mode {mode:?} level {level} texel {i}: {:?} vs {:?}",
+                                out[i],
+                                mixed[i]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn batch_helpers_match_single_block_and_report_length_mismatch() {
+        let encoder = Rgbcx::default();
+        let count = 80usize;
+
+        let mut rgba_inputs = vec![[[0u8; 4]; 16]; count];
+        let mut u8_inputs = vec![[0u8; 16]; count];
+        let mut u8x2_inputs = vec![[[0u8; 2]; 16]; count];
+        let mut i8_inputs = vec![[0i8; 16]; count];
+        let mut i8x2_inputs = vec![[[0i8; 2]; 16]; count];
+
+        for b in 0..count {
+            for i in 0..16 {
+                let v = ((b * 7 + i * 13) & 0xFF) as u8;
+                let a = if (b + i) % 5 == 0 { 32 } else { 220 };
+                rgba_inputs[b][i] = [v, v.wrapping_mul(3), 255 - v, a];
+                u8_inputs[b][i] = v;
+                u8x2_inputs[b][i] = [v, 255 - v];
+                i8_inputs[b][i] = (i16::from(v) - 128) as i8;
+                i8x2_inputs[b][i] = [
+                    (i16::from(v) - 128) as i8,
+                    (127 - (i16::from(v) % 255)) as i8,
+                ];
+            }
+        }
+
+        // BC1 & BC1 alpha
+        let mut bc1_par = vec![[0u8; 8]; count];
+        encoder
+            .encode_bc1_blocks_on(4, 6, &mut bc1_par, &rgba_inputs, true, false)
+            .unwrap();
+        for b in 0..count {
+            let mut single = [0u8; 8];
+            encoder.encode_bc1(6, &mut single, &rgba_inputs[b], true, false, None);
+            assert_eq!(bc1_par[b], single);
+        }
+        let mut rgba_out = vec![[[0u8; 4]; 16]; count];
+        unpack_bc1_blocks_on(4, &bc1_par, &mut rgba_out, true, Bc1ApproxMode::Ideal).unwrap();
+
+        let mut bc1a_par = vec![[0u8; 8]; count];
+        encoder
+            .encode_bc1_alpha_blocks_on(4, 10, &mut bc1a_par, &rgba_inputs, 128)
+            .unwrap();
+        assert!(
+            unpack_bc1_blocks_on(4, &bc1a_par, &mut rgba_out, true, Bc1ApproxMode::Ideal).unwrap()
+        );
+
+        // BC3 & BC3 HQ
+        let mut bc3_par = vec![[0u8; 16]; count];
+        encoder
+            .encode_bc3_blocks_on(4, 5, &mut bc3_par, &rgba_inputs)
+            .unwrap();
+        assert!(unpack_bc3_blocks_on(4, &bc3_par, &mut rgba_out, Bc1ApproxMode::Ideal).unwrap());
+
+        let mut bc3_hq_par = vec![[0u8; 16]; count];
+        encoder
+            .encode_bc3_hq_blocks_on(
+                4,
+                5,
+                &mut bc3_hq_par,
+                &rgba_inputs,
+                BC4_DEFAULT_SEARCH_RAD,
+                BC4_USE_ALL_MODES,
+            )
+            .unwrap();
+
+        // BC4, BC5, BC4S, BC5S
+        let mut bc4_par = vec![[0u8; 8]; count];
+        encode_bc4_blocks_on(4, &mut bc4_par, &u8_inputs).unwrap();
+        encode_bc4_hq_blocks_on(4, &mut bc4_par, &u8_inputs, 2, BC4_USE_ALL_MODES).unwrap();
+        let mut u8_out = vec![[0u8; 16]; count];
+        unpack_bc4_blocks_on(4, &bc4_par, &mut u8_out).unwrap();
+
+        let mut bc5_par = vec![[0u8; 16]; count];
+        encode_bc5_blocks_on(4, &mut bc5_par, &u8x2_inputs).unwrap();
+        encode_bc5_hq_blocks_on(4, &mut bc5_par, &u8x2_inputs, 2, BC4_USE_ALL_MODES).unwrap();
+        let mut u8x2_out = vec![[[0u8; 2]; 16]; count];
+        unpack_bc5_blocks_on(4, &bc5_par, &mut u8x2_out).unwrap();
+
+        let mut bc4s_par = vec![[0u8; 8]; count];
+        encode_bc4s_blocks_on(4, &mut bc4s_par, &i8_inputs).unwrap();
+        encode_bc4s_hq_blocks_on(4, &mut bc4s_par, &i8_inputs, 2, BC4_USE_ALL_MODES).unwrap();
+        let mut i8_out = vec![[0i8; 16]; count];
+        unpack_bc4s_blocks_on(4, &bc4s_par, &mut i8_out).unwrap();
+
+        let mut bc5s_par = vec![[0u8; 16]; count];
+        encode_bc5s_blocks_on(4, &mut bc5s_par, &i8x2_inputs).unwrap();
+        encode_bc5s_hq_blocks_on(4, &mut bc5s_par, &i8x2_inputs, 2, BC4_USE_ALL_MODES).unwrap();
+        let mut i8x2_out = vec![[[0i8; 2]; 16]; count];
+        unpack_bc5s_blocks_on(4, &bc5s_par, &mut i8x2_out).unwrap();
+
+        // Mismatched lengths return `Err(LengthMismatch)` without panicking.
+        assert_eq!(
+            encode_bc4s_blocks(&mut bc4s_par[..10], &i8_inputs[..9]),
+            Err(LengthMismatch {
+                blocks: 10,
+                pixels: 9
+            })
+        );
+        assert_eq!(
+            unpack_bc5s_blocks(&bc5s_par[..4], &mut i8x2_out[..5]),
+            Err(LengthMismatch {
+                blocks: 4,
+                pixels: 5
+            })
+        );
     }
 }

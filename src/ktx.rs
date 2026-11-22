@@ -6,20 +6,29 @@
 //! [`write_ktx2_with`] takes one. [`read_ktx2`] reads all three.
 //! Its data format descriptor is the one the Khronos tools write for each format.
 
+#[cfg(feature = "zlib")]
 use crate::miniz;
-use crate::texture::{Reader, Texture, TextureError, TextureFormat, texture_from_header};
+#[cfg(any(feature = "zlib", feature = "zstd"))]
+use crate::parallel;
+use crate::texture::{
+    MAX_TEXTURE_BYTES, Reader, Texture, TextureError, TextureFormat, texture_from_header,
+};
+#[cfg(feature = "zstd")]
 use crate::zstd;
 
 /// How the levels of a `.ktx2` file are compressed again, each by itself.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Supercompression {
     /// Not at all: the blocks as they are, ready for the GPU.
+    #[default]
     None,
     /// As zlib streams ([`crate::miniz`]), at one of miniz's levels: from
     /// [`miniz::Level::FASTEST`] to [`miniz::Level::BEST`], or [`miniz::Level::DEFAULT`].
+    #[cfg(feature = "zlib")]
     Zlib(miniz::Level),
     /// As Zstandard frames ([`crate::zstd`]), at one of zstd's levels: from 1, the quickest,
     /// to 22, the smallest, or a negative one, which is quicker still and compresses less.
+    #[cfg(feature = "zstd")]
     Zstd(zstd::Level),
 }
 
@@ -28,7 +37,9 @@ impl Supercompression {
     fn scheme(self) -> u32 {
         match self {
             Supercompression::None => 0,
+            #[cfg(feature = "zstd")]
             Supercompression::Zstd(_) => 2,
+            #[cfg(feature = "zlib")]
             Supercompression::Zlib(_) => 3,
         }
     }
@@ -55,7 +66,9 @@ const GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT: u32 = 0x8C4D;
 const GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT: u32 = 0x8C4E;
 const GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT: u32 = 0x8C4F;
 const GL_COMPRESSED_RED_RGTC1: u32 = 0x8DBB;
+const GL_COMPRESSED_SIGNED_RED_RGTC1: u32 = 0x8DBC;
 const GL_COMPRESSED_RG_RGTC2: u32 = 0x8DBD;
+const GL_COMPRESSED_SIGNED_RG_RGTC2: u32 = 0x8DBE;
 const GL_COMPRESSED_RGBA_BPTC_UNORM: u32 = 0x8E8C;
 const GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM: u32 = 0x8E8D;
 const GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT: u32 = 0x8E8E;
@@ -71,7 +84,9 @@ fn gl_formats(format: TextureFormat, srgb: bool) -> (u32, u32) {
         (TextureFormat::Bc3, false) => (GL_COMPRESSED_RGBA_S3TC_DXT5_EXT, GL_RGBA),
         (TextureFormat::Bc3, true) => (GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT, GL_RGBA),
         (TextureFormat::Bc4, _) => (GL_COMPRESSED_RED_RGTC1, GL_RED),
+        (TextureFormat::Bc4Signed, _) => (GL_COMPRESSED_SIGNED_RED_RGTC1, GL_RED),
         (TextureFormat::Bc5, _) => (GL_COMPRESSED_RG_RGTC2, GL_RG),
+        (TextureFormat::Bc5Signed, _) => (GL_COMPRESSED_SIGNED_RG_RGTC2, GL_RG),
         (TextureFormat::Bc6hUnsigned, _) => (GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT, GL_RGB),
         (TextureFormat::Bc6hSigned, _) => (GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT, GL_RGB),
         (TextureFormat::Bc7, false) => (GL_COMPRESSED_RGBA_BPTC_UNORM, GL_RGBA),
@@ -89,7 +104,9 @@ fn vk_format(format: TextureFormat, srgb: bool) -> u32 {
         (TextureFormat::Bc3, false) => 137,
         (TextureFormat::Bc3, true) => 138,
         (TextureFormat::Bc4, _) => 139,
+        (TextureFormat::Bc4Signed, _) => 140,
         (TextureFormat::Bc5, _) => 141,
+        (TextureFormat::Bc5Signed, _) => 142,
         (TextureFormat::Bc6hUnsigned, _) => 143,
         (TextureFormat::Bc6hSigned, _) => 144,
         (TextureFormat::Bc7, false) => 145,
@@ -105,27 +122,19 @@ fn put_u64(file: &mut Vec<u8>, value: u64) {
     file.extend_from_slice(&value.to_le_bytes());
 }
 
-/// The bytes of a `.ktx` file (KTX version 1) for a texture. None when the texture is not
-/// whole ([`Texture::is_valid`]).
-#[must_use]
-pub fn write_ktx1(texture: &Texture) -> Option<Vec<u8>> {
+fn encode_ktx1_header(texture: &Texture) -> Option<[u8; 64]> {
     if !texture.is_valid() {
         return None;
     }
+    let levels = u32::try_from(texture.levels.len()).ok()?;
+    for i in 0..texture.levels.len() {
+        u32::try_from(ktx1_image_size(texture, i)?).ok()?;
+    }
     let (internal_format, base_internal_format) =
         gl_formats(texture.format, texture.srgb && texture.format.can_be_srgb());
-    let mut file = Vec::with_capacity(
-        64 + texture
-            .levels
-            .iter()
-            .map(|level| level.len() + 4)
-            .sum::<usize>(),
-    );
-    file.extend_from_slice(&KTX1_IDENTIFIER);
-    // Endianness; no type, a type size of 1 and no format, as for all compressed textures; the
-    // two internal formats; the size, with the depth of a volume; the layers of an array; the
-    // faces; the levels; no key and value data.
-    for value in [
+    let mut header = [0u8; 64];
+    header[..12].copy_from_slice(&KTX1_IDENTIFIER);
+    let words = [
         KTX1_ENDIANNESS,
         0,
         1,
@@ -137,39 +146,96 @@ pub fn write_ktx1(texture: &Texture) -> Option<Vec<u8>> {
         texture.depth,
         texture.layers,
         if texture.cube { 6 } else { 1 },
-        texture.levels.len() as u32,
+        levels,
         0,
-    ] {
-        put_u32(&mut file, value);
+    ];
+    for (i, value) in words.into_iter().enumerate() {
+        header[12 + i * 4..16 + i * 4].copy_from_slice(&value.to_le_bytes());
     }
+    Some(header)
+}
+
+/// The bytes of a `.ktx` file (KTX version 1) for a texture. None when the texture is not
+/// whole ([`Texture::is_valid`]) or a level's `imageSize` exceeds `u32::MAX`.
+#[must_use]
+pub fn write_ktx1(texture: &Texture) -> Option<Vec<u8>> {
+    let header = encode_ktx1_header(texture)?;
+    let mut total_len = 64usize;
+    for level in &texture.levels {
+        total_len = total_len.checked_add(4)?.checked_add(level.len())?;
+    }
+    let mut file = Vec::with_capacity(total_len);
+    file.extend_from_slice(&header);
     for (i, level) in texture.levels.iter().enumerate() {
-        // (For a cube map that is not an array, the size is that of one face.)
-        put_u32(&mut file, ktx1_image_size(texture, i) as u32);
+        put_u32(&mut file, u32::try_from(ktx1_image_size(texture, i)?).ok()?);
         file.extend_from_slice(level);
-        // (Blocks are 8 or 16 bytes, so neither a face nor a level needs padding to four.)
     }
     Some(file)
 }
 
-/// The size a `.ktx` file gives before a level: of the whole level, except for a cube map that
-/// is not an array, where it is of one face.
-fn ktx1_image_size(texture: &Texture, level: usize) -> usize {
-    if texture.cube && texture.layers == 0 {
-        texture.image_bytes(level)
-    } else {
-        texture.level_bytes(level)
-    }
-}
-
-/// Reads a `.ktx` file (KTX version 1): a 2D texture in BC1, BC2, BC3, BC4, BC5, BC6H or BC7,
-/// with its mip levels; a cube map, a texture array, an array of cube maps or a volume texture
-/// as well as a plain one.
+/// Streams a `.ktx` file (KTX version 1) for `texture` directly to `writer` without building an
+/// intermediate whole-file buffer.
 ///
 /// # Errors
 ///
-/// [`TextureError::Unsupported`] for a file written on a big-endian machine and for other
-/// formats, and [`TextureError::Invalid`] for a file that is not a `.ktx` one or is damaged.
+/// Returns `InvalidInput` if `!texture.is_valid()` or a level's `imageSize` exceeds `u32::MAX`,
+/// and propagates any I/O error from `writer`.
+#[cfg(feature = "std")]
+pub fn write_ktx1_to(texture: &Texture, mut writer: impl std::io::Write) -> std::io::Result<()> {
+    let header = encode_ktx1_header(texture).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the texture is not valid for a .ktx file",
+        )
+    })?;
+    writer.write_all(&header)?;
+    for (i, level) in texture.levels.iter().enumerate() {
+        let img_size = ktx1_image_size(texture, i)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "a level exceeds the 32-bit KTX1 size limit",
+                )
+            })?;
+        writer.write_all(&img_size.to_le_bytes())?;
+        writer.write_all(level)?;
+    }
+    Ok(())
+}
+
+/// The size a `.ktx` file gives before a level: of the whole level, except for a cube map that
+/// is not an array, where it is of one face.
+fn ktx1_image_size(texture: &Texture, level: usize) -> Option<usize> {
+    if texture.cube && texture.layers == 0 {
+        texture.checked_image_bytes(level)
+    } else {
+        texture.checked_level_bytes(level)
+    }
+}
+
+/// Reads a `.ktx` file (KTX version 1): a 2D texture in BC1, BC2, BC3, BC4, BC5 (unsigned or
+/// signed), BC6H or BC7, with its mip levels; a cube map, a texture array, an array of cube
+/// maps or a volume texture as well as a plain one, capped at [`MAX_TEXTURE_BYTES`]
+/// ([`read_ktx1_with_limit`] for a custom budget).
+///
+/// # Errors
+///
+/// [`TextureError::Unsupported`] for a file written on a big-endian machine, for other formats,
+/// and for textures exceeding [`MAX_TEXTURE_BYTES`]; [`TextureError::Invalid`] for a file that
+/// is not a `.ktx` one or is damaged.
 pub fn read_ktx1(file: &[u8]) -> Result<Texture, TextureError> {
+    read_ktx1_with_limit(file, MAX_TEXTURE_BYTES)
+}
+
+/// Reads a `.ktx` file (KTX version 1), rejecting textures whose total unpacked block data
+/// exceeds `max_bytes`.
+///
+/// # Errors
+///
+/// As [`read_ktx1`], with `max_bytes` in place of [`MAX_TEXTURE_BYTES`].
+#[allow(clippy::too_many_lines)]
+pub fn read_ktx1_with_limit(file: &[u8], max_bytes: usize) -> Result<Texture, TextureError> {
     if file.len() < 12 || file[..12] != KTX1_IDENTIFIER {
         return Err(TextureError::Invalid("no KTX identifier"));
     }
@@ -206,6 +272,11 @@ pub fn read_ktx1(file: &[u8]) -> Result<Texture, TextureError> {
     if gl_type != 0 || gl_format != 0 {
         return Err(TextureError::Unsupported("pixels that are not in blocks"));
     }
+    if !key_value_bytes.is_multiple_of(4) {
+        return Err(TextureError::Invalid(
+            "key-value data is not a multiple of four bytes",
+        ));
+    }
     let (format, srgb) = match internal_format {
         GL_COMPRESSED_RGB_S3TC_DXT1_EXT | GL_COMPRESSED_RGBA_S3TC_DXT1_EXT => {
             (TextureFormat::Bc1, false)
@@ -218,7 +289,9 @@ pub fn read_ktx1(file: &[u8]) -> Result<Texture, TextureError> {
         GL_COMPRESSED_RGBA_S3TC_DXT5_EXT => (TextureFormat::Bc3, false),
         GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT => (TextureFormat::Bc3, true),
         GL_COMPRESSED_RED_RGTC1 => (TextureFormat::Bc4, false),
+        GL_COMPRESSED_SIGNED_RED_RGTC1 => (TextureFormat::Bc4Signed, false),
         GL_COMPRESSED_RG_RGTC2 => (TextureFormat::Bc5, false),
+        GL_COMPRESSED_SIGNED_RG_RGTC2 => (TextureFormat::Bc5Signed, false),
         GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT => (TextureFormat::Bc6hUnsigned, false),
         GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT => (TextureFormat::Bc6hSigned, false),
         GL_COMPRESSED_RGBA_BPTC_UNORM => (TextureFormat::Bc7, false),
@@ -241,27 +314,41 @@ pub fn read_ktx1(file: &[u8]) -> Result<Texture, TextureError> {
         array_elements,
         faces == 6,
         level_count,
+        max_bytes,
     )?;
 
+    let kv_len = usize::try_from(key_value_bytes)
+        .map_err(|_| TextureError::Invalid("the file is cut short"))?;
     let mut at = reader
         .at
-        .checked_add(key_value_bytes as usize)
+        .checked_add(kv_len)
+        .filter(|&end| end <= file.len())
         .ok_or(TextureError::Invalid("the file is cut short"))?;
     for level in 0..texture.levels.len() {
         reader.at = at;
-        if reader.u32()? as usize != ktx1_image_size(&texture, level) {
+        let expected_img_size = ktx1_image_size(&texture, level).ok_or(
+            TextureError::Unsupported("the texture is too large for memory"),
+        )?;
+        if reader.u32()? as usize != expected_img_size {
             return Err(TextureError::Invalid(
                 "a level is not the size its pixels need",
             ));
         }
-        let size = texture.level_bytes(level);
+        let size = texture
+            .checked_level_bytes(level)
+            .ok_or(TextureError::Unsupported(
+                "the texture is too large for memory",
+            ))?;
         let blocks = reader
             .at
             .checked_add(size)
             .and_then(|end| file.get(reader.at..end))
             .ok_or(TextureError::Invalid("the file is cut short"))?;
         texture.levels[level] = blocks.to_vec();
-        at = reader.at + size.next_multiple_of(4);
+        at = size
+            .checked_next_multiple_of(4)
+            .and_then(|padded| reader.at.checked_add(padded))
+            .ok_or(TextureError::Invalid("the file is cut short"))?;
     }
     Ok(texture)
 }
@@ -279,8 +366,8 @@ fn data_format_descriptor(format: TextureFormat, srgb: bool) -> Vec<u8> {
         TextureFormat::Bc1 => (128, &[(0, 0)]),
         TextureFormat::Bc2 => (129, &[(15, 0), (0, 64)]),
         TextureFormat::Bc3 => (130, &[(15, 0), (0, 64)]),
-        TextureFormat::Bc4 => (131, &[(0, 0)]),
-        TextureFormat::Bc5 => (132, &[(0, 0), (1, 64)]),
+        TextureFormat::Bc4 | TextureFormat::Bc4Signed => (131, &[(0, 0)]),
+        TextureFormat::Bc5 | TextureFormat::Bc5Signed => (132, &[(0, 0), (1, 64)]),
         TextureFormat::Bc6hUnsigned | TextureFormat::Bc6hSigned => (133, &[(0, 0)]),
         TextureFormat::Bc7 => (134, &[(0, 0)]),
     };
@@ -292,6 +379,9 @@ fn data_format_descriptor(format: TextureFormat, srgb: bool) -> Vec<u8> {
     let (flags, lower, upper) = match format {
         TextureFormat::Bc6hUnsigned => (FLOAT, 0.0f32.to_bits(), 1.0f32.to_bits()),
         TextureFormat::Bc6hSigned => (FLOAT | SIGNED, (-1.0f32).to_bits(), 1.0f32.to_bits()),
+        TextureFormat::Bc4Signed | TextureFormat::Bc5Signed => {
+            (SIGNED, i32::MIN as u32, i32::MAX as u32)
+        }
         _ => (0, 0, u32::MAX),
     };
     let block_size = 24 + 16 * samples.len() as u32;
@@ -323,59 +413,73 @@ fn data_format_descriptor(format: TextureFormat, srgb: bool) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_le_bytes()).collect()
 }
 
-/// The bytes of a `.ktx2` file (KTX version 2) for a texture, its levels not supercompressed.
-/// None when the texture is not whole ([`Texture::is_valid`]).
-#[must_use]
-pub fn write_ktx2(texture: &Texture) -> Option<Vec<u8>> {
-    write_ktx2_with(texture, Supercompression::None)
+struct PreparedKtx2<'a> {
+    preamble: Vec<u8>,
+    packed: Vec<std::borrow::Cow<'a, [u8]>>,
+    offsets: Vec<usize>,
+    total_len: usize,
 }
 
-/// The bytes of a `.ktx2` file (KTX version 2) for a texture, its levels supercompressed as
-/// asked. None when the texture is not whole ([`Texture::is_valid`]).
-#[must_use]
-pub fn write_ktx2_with(texture: &Texture, supercompression: Supercompression) -> Option<Vec<u8>> {
+fn prepare_ktx2(texture: &Texture, supercompression: Supercompression) -> Option<PreparedKtx2<'_>> {
     if !texture.is_valid() {
         return None;
     }
     let srgb = texture.srgb && texture.format.can_be_srgb();
     let descriptor = data_format_descriptor(texture.format, srgb);
     let level_count = texture.levels.len();
-    // The bytes of each level as the file holds them.
-    let packed: Vec<std::borrow::Cow<[u8]>> = texture
-        .levels
-        .iter()
-        .map(|level| match supercompression {
-            Supercompression::None => Some(std::borrow::Cow::Borrowed(&level[..])),
-            Supercompression::Zlib(zlib_level) => {
-                Some(std::borrow::Cow::Owned(miniz::compress(level, zlib_level)))
-            }
-            Supercompression::Zstd(zstd_level) => zstd::compress(level, zstd_level)
-                .ok()
-                .map(std::borrow::Cow::Owned),
-        })
-        .collect::<Option<_>>()?;
-    // A level starts at a multiple of the block's bytes (and of four); a supercompressed one
-    // anywhere.
+    let level_count_u32 = u32::try_from(level_count).ok()?;
+
+    let packed: Vec<std::borrow::Cow<'_, [u8]>> = match supercompression {
+        Supercompression::None => texture
+            .levels
+            .iter()
+            .map(|level| std::borrow::Cow::Borrowed(&level[..]))
+            .collect(),
+        #[cfg(any(feature = "zlib", feature = "zstd"))]
+        _ => {
+            let mut slots: Vec<Option<std::borrow::Cow<'_, [u8]>>> = vec![None; level_count];
+            let jobs: Vec<_> = texture
+                .levels
+                .iter()
+                .map(Vec::as_slice)
+                .zip(slots.iter_mut())
+                .collect();
+            parallel::for_each(jobs, parallel::worker_count(0), |(level, slot)| {
+                *slot = match supercompression {
+                    Supercompression::None => Some(std::borrow::Cow::Borrowed(level)),
+                    #[cfg(feature = "zlib")]
+                    Supercompression::Zlib(zlib_level) => {
+                        Some(std::borrow::Cow::Owned(miniz::compress(level, zlib_level)))
+                    }
+                    #[cfg(feature = "zstd")]
+                    Supercompression::Zstd(zstd_level) => zstd::compress(level, zstd_level)
+                        .ok()
+                        .map(std::borrow::Cow::Owned),
+                };
+            });
+            slots.into_iter().collect::<Option<_>>()?
+        }
+    };
+
     let alignment = if supercompression == Supercompression::None {
         texture.format.bytes_per_block()
     } else {
         1
     };
 
-    // Where each level goes: the smallest first, the largest last.
-    let descriptor_at = 80 + 24 * level_count;
-    let mut at = descriptor_at + descriptor.len();
+    let descriptor_at = 80usize.checked_add(level_count.checked_mul(24)?)?;
+    let descriptor_at_u32 = u32::try_from(descriptor_at).ok()?;
+    let descriptor_len_u32 = u32::try_from(descriptor.len()).ok()?;
+    let mut at = descriptor_at.checked_add(descriptor.len())?;
     let mut offsets = vec![0usize; level_count];
     for level in (0..level_count).rev() {
-        at = at.next_multiple_of(alignment);
+        at = at.checked_next_multiple_of(alignment)?;
         offsets[level] = at;
-        at += packed[level].len();
+        at = at.checked_add(packed[level].len())?;
     }
 
-    let mut file = Vec::with_capacity(at);
-    file.extend_from_slice(&KTX2_IDENTIFIER);
-    // The format; a type size of 1, as for all block formats; the size, with the depth of a
-    // volume; the layers of an array; the faces; the levels; the supercompression.
+    let mut preamble = Vec::with_capacity(descriptor_at + descriptor.len());
+    preamble.extend_from_slice(&KTX2_IDENTIFIER);
     for value in [
         vk_format(texture.format, srgb),
         1,
@@ -384,44 +488,120 @@ pub fn write_ktx2_with(texture: &Texture, supercompression: Supercompression) ->
         texture.depth,
         texture.layers,
         if texture.cube { 6 } else { 1 },
-        level_count as u32,
+        level_count_u32,
         supercompression.scheme(),
     ] {
-        put_u32(&mut file, value);
+        put_u32(&mut preamble, value);
     }
-    // The descriptor's place and size; no key and value data; no supercompression data.
-    for value in [descriptor_at as u32, descriptor.len() as u32, 0, 0] {
-        put_u32(&mut file, value);
+    for value in [descriptor_at_u32, descriptor_len_u32, 0, 0] {
+        put_u32(&mut preamble, value);
     }
-    put_u64(&mut file, 0);
-    put_u64(&mut file, 0);
-    // For each level: where it is, its bytes in the file, and its bytes as blocks.
+    put_u64(&mut preamble, 0);
+    put_u64(&mut preamble, 0);
     for level in 0..level_count {
-        put_u64(&mut file, offsets[level] as u64);
-        put_u64(&mut file, packed[level].len() as u64);
-        put_u64(&mut file, texture.levels[level].len() as u64);
+        put_u64(&mut preamble, offsets[level] as u64);
+        put_u64(&mut preamble, packed[level].len() as u64);
+        put_u64(&mut preamble, texture.levels[level].len() as u64);
     }
-    file.extend_from_slice(&descriptor);
-    for level in (0..level_count).rev() {
-        file.resize(offsets[level], 0);
-        file.extend_from_slice(&packed[level]);
+    preamble.extend_from_slice(&descriptor);
+
+    Some(PreparedKtx2 {
+        preamble,
+        packed,
+        offsets,
+        total_len: at,
+    })
+}
+
+/// The bytes of a `.ktx2` file (KTX version 2) for a texture, its levels not supercompressed.
+/// None when the texture is not whole ([`Texture::is_valid`]).
+#[must_use]
+pub fn write_ktx2(texture: &Texture) -> Option<Vec<u8>> {
+    write_ktx2_with(texture, Supercompression::None)
+}
+
+/// The bytes of a `.ktx2` file (KTX version 2) for a texture, its levels supercompressed as
+/// asked (across all cores when there is more than one level). None when the texture is not
+/// whole ([`Texture::is_valid`]).
+#[must_use]
+pub fn write_ktx2_with(texture: &Texture, supercompression: Supercompression) -> Option<Vec<u8>> {
+    let prepared = prepare_ktx2(texture, supercompression)?;
+    let mut file = Vec::with_capacity(prepared.total_len);
+    file.extend_from_slice(&prepared.preamble);
+    for level in (0..prepared.packed.len()).rev() {
+        file.resize(prepared.offsets[level], 0);
+        file.extend_from_slice(&prepared.packed[level]);
     }
     Some(file)
 }
 
-/// Reads a `.ktx2` file (KTX version 2): a 2D texture in BC1, BC2, BC3, BC4, BC5, BC6H or BC7,
-/// with its mip levels; a cube map, a texture array, an array of cube maps or a volume texture
-/// as well as a plain one, its levels as they are or supercompressed with zlib or with
-/// Zstandard.
+/// Streams a `.ktx2` file (KTX version 2, uncompressed levels) for `texture` directly to
+/// `writer` without building an intermediate whole-file buffer.
 ///
 /// # Errors
 ///
-/// [`TextureError::Unsupported`] for other formats and for the supercompression that is left
-/// (BasisLZ, which is only for Basis's own formats), and [`TextureError::Invalid`] for a file
-/// that is not a `.ktx2` one or is damaged.
-// (One pass through the header, in the order the format lays it out.)
-#[allow(clippy::too_many_lines)]
+/// Returns `InvalidInput` if `!texture.is_valid()`, and propagates any I/O error from `writer`.
+#[cfg(feature = "std")]
+pub fn write_ktx2_to(texture: &Texture, writer: impl std::io::Write) -> std::io::Result<()> {
+    write_ktx2_with_to(texture, Supercompression::None, writer)
+}
+
+/// Streams a `.ktx2` file (KTX version 2) with `supercompression` directly to `writer`.
+///
+/// # Errors
+///
+/// Returns `InvalidInput` if `!texture.is_valid()` or supercompression fails, and propagates
+/// any I/O error from `writer`.
+#[cfg(feature = "std")]
+pub fn write_ktx2_with_to(
+    texture: &Texture,
+    supercompression: Supercompression,
+    mut writer: impl std::io::Write,
+) -> std::io::Result<()> {
+    let prepared = prepare_ktx2(texture, supercompression).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the texture is not valid for a .ktx2 file",
+        )
+    })?;
+    writer.write_all(&prepared.preamble)?;
+    let mut cursor = prepared.preamble.len();
+    let zero_pad = [0u8; 16];
+    for level in (0..prepared.packed.len()).rev() {
+        let pad = prepared.offsets[level] - cursor;
+        if pad > 0 {
+            writer.write_all(&zero_pad[..pad])?;
+        }
+        writer.write_all(&prepared.packed[level])?;
+        cursor = prepared.offsets[level] + prepared.packed[level].len();
+    }
+    Ok(())
+}
+
+/// Reads a `.ktx2` file (KTX version 2): a 2D texture in BC1, BC2, BC3, BC4, BC5 (unsigned or
+/// signed), BC6H or BC7, with its mip levels; a cube map, a texture array, an array of cube
+/// maps or a volume texture as well as a plain one, its levels as they are or supercompressed
+/// with zlib or with Zstandard, capped at [`MAX_TEXTURE_BYTES`] ([`read_ktx2_with_limit`] for a
+/// custom budget).
+///
+/// # Errors
+///
+/// [`TextureError::Unsupported`] for other formats, BasisLZ supercompression, disabled
+/// supercompression features, and textures exceeding [`MAX_TEXTURE_BYTES`];
+/// [`TextureError::Invalid`] for a file that is not a `.ktx2` one or violates KTX 2.0 bounds or
+/// header invariants.
 pub fn read_ktx2(file: &[u8]) -> Result<Texture, TextureError> {
+    read_ktx2_with_limit(file, MAX_TEXTURE_BYTES)
+}
+
+/// Reads a `.ktx2` file (KTX version 2), rejecting textures whose total unpacked block data
+/// exceeds `max_bytes`.
+///
+/// # Errors
+///
+/// As [`read_ktx2`], with `max_bytes` in place of [`MAX_TEXTURE_BYTES`].
+#[allow(clippy::too_many_lines)]
+pub fn read_ktx2_with_limit(file: &[u8], max_bytes: usize) -> Result<Texture, TextureError> {
     if file.len() < 12 || file[..12] != KTX2_IDENTIFIER {
         return Err(TextureError::Invalid("no KTX 2 identifier"));
     }
@@ -435,7 +615,7 @@ pub fn read_ktx2(file: &[u8]) -> Result<Texture, TextureError> {
     }
     let [
         format_number,
-        _type_size,
+        type_size,
         width,
         height,
         depth,
@@ -452,7 +632,9 @@ pub fn read_ktx2(file: &[u8]) -> Result<Texture, TextureError> {
         137 => (TextureFormat::Bc3, false),
         138 => (TextureFormat::Bc3, true),
         139 => (TextureFormat::Bc4, false),
+        140 => (TextureFormat::Bc4Signed, false),
         141 => (TextureFormat::Bc5, false),
+        142 => (TextureFormat::Bc5Signed, false),
         143 => (TextureFormat::Bc6hUnsigned, false),
         144 => (TextureFormat::Bc6hSigned, false),
         145 => (TextureFormat::Bc7, false),
@@ -463,11 +645,28 @@ pub fn read_ktx2(file: &[u8]) -> Result<Texture, TextureError> {
             ));
         }
     };
+    if type_size != 1 {
+        return Err(TextureError::Invalid(
+            "typeSize is not 1 for a block format",
+        ));
+    }
     if faces != 1 && faces != 6 {
         return Err(TextureError::Invalid("faces that are neither one nor six"));
     }
     match supercompression {
-        0 | 2 | 3 => {}
+        0 => {}
+        2 => {
+            #[cfg(not(feature = "zstd"))]
+            return Err(TextureError::Unsupported(
+                "Zstandard supercompression requires the zstd feature",
+            ));
+        }
+        3 => {
+            #[cfg(not(feature = "zlib"))]
+            return Err(TextureError::Unsupported(
+                "zlib supercompression requires the zlib feature",
+            ));
+        }
         1 => {
             return Err(TextureError::Unsupported(
                 "BasisLZ supercompression, which is not for block formats",
@@ -479,6 +678,11 @@ pub fn read_ktx2(file: &[u8]) -> Result<Texture, TextureError> {
             ));
         }
     }
+
+    let (dfd_offset, dfd_length, kvd_offset, kvd_length) =
+        (reader.u32()?, reader.u32()?, reader.u32()?, reader.u32()?);
+    let (sgd_offset, sgd_length) = (reader.u64()?, reader.u64()?);
+
     let mut texture = texture_from_header(
         format,
         srgb,
@@ -488,43 +692,81 @@ pub fn read_ktx2(file: &[u8]) -> Result<Texture, TextureError> {
         layers,
         faces == 6,
         level_count,
+        max_bytes,
     )?;
 
-    // (Past the places of the descriptor, the key and value data and the supercompression
-    // data, none of which is needed.)
-    reader.at = 80;
+    let header_and_index_end = texture
+        .levels
+        .len()
+        .checked_mul(24)
+        .and_then(|idx_bytes| 80usize.checked_add(idx_bytes))
+        .filter(|&end| end <= file.len())
+        .ok_or(TextureError::Invalid("the file is cut short"))?;
+
+    let valid_section = |offset: u64, length: u64, required: bool| -> bool {
+        if length == 0 {
+            return !required && offset == 0;
+        }
+        let Ok(off) = usize::try_from(offset) else {
+            return false;
+        };
+        let Ok(len) = usize::try_from(length) else {
+            return false;
+        };
+        off >= header_and_index_end && off.checked_add(len).is_some_and(|end| end <= file.len())
+    };
+    if !valid_section(u64::from(dfd_offset), u64::from(dfd_length), true)
+        || !valid_section(u64::from(kvd_offset), u64::from(kvd_length), false)
+        || !valid_section(sgd_offset, sgd_length, false)
+    {
+        return Err(TextureError::Invalid("a header section is out of bounds"));
+    }
+
     for level in 0..texture.levels.len() {
         let (offset, length, uncompressed) = (reader.u64()?, reader.u64()?, reader.u64()?);
-        let size = texture.level_bytes(level);
-        if (if supercompression == 0 {
-            length
+        let size = texture
+            .checked_level_bytes(level)
+            .ok_or(TextureError::Unsupported(
+                "the texture is too large for memory",
+            ))?;
+        let expected = size as u64;
+        let sizes_match = if supercompression == 0 {
+            length == expected && uncompressed == expected
         } else {
-            uncompressed
-        }) != size as u64
-        {
+            uncompressed == expected
+        };
+        if !sizes_match {
             return Err(TextureError::Invalid(
                 "a level is not the size its pixels need",
             ));
         }
         let bytes = usize::try_from(offset)
             .ok()
+            .filter(|&off| off >= header_and_index_end)
             .zip(usize::try_from(length).ok())
-            .and_then(|(offset, length)| file.get(offset..offset.checked_add(length)?))
-            .ok_or(TextureError::Invalid("the file is cut short"))?;
+            .and_then(|(off, len)| file.get(off..off.checked_add(len)?))
+            .ok_or(if offset < header_and_index_end as u64 {
+                TextureError::Invalid("a level points into the header")
+            } else {
+                TextureError::Invalid("the file is cut short")
+            })?;
         texture.levels[level] = match supercompression {
             0 => bytes.to_vec(),
+            #[cfg(feature = "zstd")]
             2 => zstd::decompress(bytes, size)
                 .ok()
                 .filter(|blocks| blocks.len() == size)
                 .ok_or(TextureError::Invalid(
                     "a level's compressed bytes are damaged",
                 ))?,
-            _ => miniz::decompress(bytes, size)
+            #[cfg(feature = "zlib")]
+            3 => miniz::decompress(bytes, size)
                 .ok()
                 .filter(|blocks| blocks.len() == size)
                 .ok_or(TextureError::Invalid(
                     "a level's compressed bytes are damaged",
                 ))?,
+            _ => unreachable!("checked above"),
         };
     }
     Ok(texture)
@@ -534,12 +776,14 @@ pub fn read_ktx2(file: &[u8]) -> Result<Texture, TextureError> {
 mod tests {
     use super::*;
 
-    const FORMATS: [TextureFormat; 8] = [
+    const FORMATS: [TextureFormat; 10] = [
         TextureFormat::Bc1,
         TextureFormat::Bc2,
         TextureFormat::Bc3,
         TextureFormat::Bc4,
+        TextureFormat::Bc4Signed,
         TextureFormat::Bc5,
+        TextureFormat::Bc5Signed,
         TextureFormat::Bc6hUnsigned,
         TextureFormat::Bc6hSigned,
         TextureFormat::Bc7,
@@ -704,6 +948,7 @@ mod tests {
         ));
     }
 
+    #[cfg(all(feature = "zlib", feature = "zstd"))]
     #[test]
     fn levels_go_out_supercompressed_and_come_back() {
         // Blocks that compress: the same few over and over.
@@ -965,14 +1210,17 @@ mod tests {
             Err(TextureError::Unsupported("a big-endian file"))
         );
         let mut compressed = ktx2.clone();
-        // Said to be compressed with Zstandard, which the blocks are not.
-        compressed[44] = 2;
-        assert_eq!(
-            read_ktx2(&compressed),
-            Err(TextureError::Invalid(
-                "a level's compressed bytes are damaged"
-            ))
-        );
+        #[cfg(feature = "zstd")]
+        {
+            // Said to be compressed with Zstandard, which the blocks are not.
+            compressed[44] = 2;
+            assert_eq!(
+                read_ktx2(&compressed),
+                Err(TextureError::Invalid(
+                    "a level's compressed bytes are damaged"
+                ))
+            );
+        }
         compressed[44] = 1;
         assert!(matches!(
             read_ktx2(&compressed),

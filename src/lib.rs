@@ -54,7 +54,20 @@
 //!
 //! # Cargo features
 //!
-//! - `nightly-simd`: the hottest loop of [`bc7e`] written with `std::simd`, which needs a
+//! All features below except `nightly-simd` are enabled by default; building with
+//! `--no-default-features` compiles a zero-dependency BC1–BC7 and BC6H codec crate:
+//!
+//! - `std`: multithreading (`std::thread`), filesystem `load`/`save` helpers, and `std::io`
+//!   streaming container APIs.
+//! - `dds`: DirectDraw Surface (`.dds`) container reading and writing (`dds` module).
+//! - `ktx`: Khronos Texture (`.ktx` and `.ktx2`) container reading and writing (`ktx` module).
+//! - `zlib`: zlib supercompression for `.ktx2` files and the `miniz` re-export.
+//! - `zstd`: Zstandard supercompression for `.ktx2` files and the `zstd` re-export.
+//! - `image-io`: `.png`, `.bmp`, `.jpg`, `.tga`, `.psd`, `.gif`, `.pgm`, `.ppm` and `.hdr`
+//!   file support on [`image::Image`] and [`image::HdrImage`], and the `stb_image` and
+//!   `stb_image_write` re-exports.
+//! - `exr`: OpenEXR (`.exr`) file support on [`image::HdrImage`] and the `tinyexr` re-export.
+//! - `nightly-simd`: the hottest loops of [`bc7e`] written with `std::simd`, which needs a
 //!   nightly compiler. The blocks are the same with and without it.
 
 #![forbid(unsafe_code)]
@@ -68,10 +81,12 @@ mod bc6h_enc_tables;
 pub mod bc7decomp;
 pub mod bc7e;
 pub mod bc7enc;
+#[cfg(feature = "dds")]
 pub mod dds;
 pub mod ert;
 mod fmath;
 pub mod image;
+#[cfg(feature = "ktx")]
 pub mod ktx;
 mod lanes;
 mod parallel;
@@ -82,7 +97,7 @@ pub mod texture;
 
 /// Blocks and the sets of sixteen pixels to pack into them, which are not as many as each
 /// other.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LengthMismatch {
     /// How many blocks there are.
     pub blocks: usize,
@@ -114,19 +129,38 @@ impl std::fmt::Display for LengthMismatch {
 impl std::error::Error for LengthMismatch {}
 
 // The ports that are crates of their own, under the names they had here.
+#[cfg(feature = "zlib")]
 pub use miniz_nrp as miniz;
+#[cfg(feature = "image-io")]
 pub use stb_image_nrp as stb_image;
+#[cfg(feature = "image-io")]
 pub use stb_image_write_nrp as stb_image_write;
+#[cfg(feature = "exr")]
 pub use tinyexr_nrp as tinyexr;
+#[cfg(feature = "zstd")]
 pub use zstd_nrp as zstd;
 
 /// (The README's examples, compiled and run with the tests.)
-#[cfg(doctest)]
+#[cfg(all(
+    doctest,
+    feature = "std",
+    feature = "dds",
+    feature = "ktx",
+    feature = "image-io",
+    feature = "exr"
+))]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
 
 /// (And those of `docs/examples.md`.)
-#[cfg(doctest)]
+#[cfg(all(
+    doctest,
+    feature = "std",
+    feature = "dds",
+    feature = "ktx",
+    feature = "image-io",
+    feature = "exr"
+))]
 #[doc = include_str!("../docs/examples.md")]
 struct ExamplesDoctests;
 

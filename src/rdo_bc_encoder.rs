@@ -28,8 +28,8 @@ use crate::parallel;
 use crate::rgbcx::{self, Bc1ApproxMode, Rgbcx};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-/// The block formats the encoder makes: the C++'s `m_dxgi_format`, and BC2, which the C++
-/// does not make.
+/// The block formats the encoder makes: the C++'s `m_dxgi_format`, plus BC2
+/// ([`crate::bc2`]) and signed BC4/BC5 (`BC4_SNORM`, `BC5_SNORM`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BlockFormat {
     /// RGB, 8 bytes a block.
@@ -40,10 +40,16 @@ pub enum BlockFormat {
     Bc2,
     /// RGB with alpha, 16 bytes a block.
     Bc3,
-    /// One channel, 8 bytes a block.
+    /// One unsigned channel (`BC4_UNORM`), 8 bytes a block.
     Bc4,
-    /// Two channels, 16 bytes a block.
+    /// One signed channel (`BC4_SNORM`), 8 bytes a block. Pixels in an [`Image`] are biased by
+    /// `-128` (`0 -> -128`, `128 -> 0`, `255 -> 127`) when packing and `+128` when unpacking.
+    Bc4Signed,
+    /// Two unsigned channels (`BC5_UNORM`), 16 bytes a block.
     Bc5,
+    /// Two signed channels (`BC5_SNORM`), 16 bytes a block. Pixels in an [`Image`] are biased by
+    /// `-128` when packing and `+128` when unpacking.
+    Bc5Signed,
     /// RGB or RGBA, 16 bytes a block.
     Bc7,
 }
@@ -53,8 +59,12 @@ impl BlockFormat {
     #[must_use]
     pub fn bytes_per_block(self) -> u32 {
         match self {
-            BlockFormat::Bc1 | BlockFormat::Bc4 => 8,
-            BlockFormat::Bc2 | BlockFormat::Bc3 | BlockFormat::Bc5 | BlockFormat::Bc7 => 16,
+            BlockFormat::Bc1 | BlockFormat::Bc4 | BlockFormat::Bc4Signed => 8,
+            BlockFormat::Bc2
+            | BlockFormat::Bc3
+            | BlockFormat::Bc5
+            | BlockFormat::Bc5Signed
+            | BlockFormat::Bc7 => 16,
         }
     }
 
@@ -66,7 +76,9 @@ impl BlockFormat {
             BlockFormat::Bc2 => 74,
             BlockFormat::Bc3 => 77,
             BlockFormat::Bc4 => 80,
+            BlockFormat::Bc4Signed => 81,
             BlockFormat::Bc5 => 83,
+            BlockFormat::Bc5Signed => 84,
             BlockFormat::Bc7 => 98,
         }
     }
@@ -151,6 +163,11 @@ pub struct RdoBcParams {
     /// The threads to work on, 0 for all the machine has. It does not change the blocks. (The
     /// crate's own setting.)
     pub threads: u32,
+    /// Compare BC4 and BC5 blocks against [`RdoBcParams::bc45_channel0`] (and
+    /// [`RdoBcParams::bc45_channel1`] for BC5) during the rate-distortion pass instead of
+    /// `bc7enc_rdo`'s hardcoded red (and red/green). Default `false` for bit-exact parity with
+    /// `bc7enc_rdo`.
+    pub rdo_use_selected_bc45_channels: bool,
 }
 
 impl Default for RdoBcParams {
@@ -203,6 +220,7 @@ impl RdoBcParams {
             use_bc7e: true,
             rdo_max_threads: 128,
             threads: 0,
+            rdo_use_selected_bc45_channels: false,
         }
     }
 
@@ -244,14 +262,14 @@ fn luma(pixel: ColorRgba) -> u32 {
 
 /// The mask of blocks the C++ calls `ultrasmooth_blocks_vis`: a byte a block, and its flood
 /// fill (`image_u8::flood_fill`, after Graphics Gems' SeedFill.c).
-struct BlockMask {
-    width: i32,
-    height: i32,
-    values: Vec<u8>,
+pub(crate) struct BlockMask {
+    pub(crate) width: i32,
+    pub(crate) height: i32,
+    pub(crate) values: Vec<u8>,
 }
 
 impl BlockMask {
-    fn get_clamped(&self, x: i32, y: i32) -> u8 {
+    pub(crate) fn get_clamped(&self, x: i32, y: i32) -> u8 {
         self.values
             [(x.clamp(0, self.width - 1) + y.clamp(0, self.height - 1) * self.width) as usize]
     }
@@ -266,19 +284,23 @@ impl BlockMask {
 
     /// Fills the region of 0 that holds a place with 255; the places filled are added to a
     /// list and counted.
-    fn flood_fill(&mut self, mut x: i32, mut y: i32, set_pixels: &mut Vec<(i32, i32)>) -> u32 {
+    pub(crate) fn flood_fill(
+        &mut self,
+        mut x: i32,
+        mut y: i32,
+        set_pixels: &mut Vec<(i32, i32)>,
+    ) -> u32 {
         let mut total_set = 0u32;
 
         if !self.is_inside(x, y) {
             return 0;
         }
 
-        // (The C++ keeps a segment's four numbers in 16 bits each.)
-        let mut stack: Vec<[i16; 4]> = Vec::with_capacity(64);
+        let mut stack: Vec<[i32; 4]> = Vec::with_capacity(64);
         let height = self.height;
-        let push = |stack: &mut Vec<[i16; 4]>, y: i32, xl: i32, xr: i32, dy: i32| {
+        let push = |stack: &mut Vec<[i32; 4]>, y: i32, xl: i32, xr: i32, dy: i32| {
             if y + dy >= 0 && y + dy < height {
-                stack.push([y as i16, xl as i16, xr as i16, dy as i16]);
+                stack.push([y, xl, xr, dy]);
             }
         };
 
@@ -286,12 +308,8 @@ impl BlockMask {
         push(&mut stack, y + 1, x, x, -1);
 
         while let Some(segment) = stack.pop() {
-            let (x1, x2, dy) = (
-                i32::from(segment[1]),
-                i32::from(segment[2]),
-                i32::from(segment[3]),
-            );
-            y = i32::from(segment[0]) + dy;
+            let [seg_y, x1, x2, dy] = segment;
+            y = seg_y + dy;
 
             x = x1;
             while x >= 0 && self.is_inside(x, y) {
@@ -344,77 +362,35 @@ impl BlockMask {
     }
 }
 
-/// For each block, the scale the rate-distortion pass gives its error when the block lies in a
-/// large, very smooth region of the image (120), or -1 for the pass to work one out.
-// (One pass, step for step as the original's, its state shared throughout.)
-#[allow(clippy::too_many_lines)]
-fn compute_block_mse_scales(
-    source_image: &Image,
-    blocks_x: u32,
-    blocks_y: u32,
+/// Morphological dilation + connected-component filtering on an initial block-smoothness mask,
+/// returning `120.0` for blocks in large ultrasmooth regions and `-1.0` elsewhere.
+pub(crate) fn finalize_block_mse_scales(
+    mut vis: BlockMask,
     total_blocks: u32,
     rdo_debug_output: bool,
 ) -> Vec<f32> {
-    const ULTRASMOOTH_BLOCK_STD_DEV_THRESHOLD: f32 = 2.9;
-    const DARK_THRESHOLD: f32 = 13.0;
-    const BRIGHT_THRESHOLD: f32 = 222.0;
     const ULTRAMOOTH_BLOCK_MSE_SCALE: f32 = 120.0;
     const ULTRASMOOTH_REGION_TOO_SMALL_THRESHOLD: u32 = 64;
 
-    let mut vis = BlockMask {
-        width: blocks_x as i32,
-        height: blocks_y as i32,
-        values: vec![0u8; total_blocks as usize],
-    };
+    let mut scratch = vec![0u8; vis.values.len()];
 
-    for by in 0..blocks_y {
-        for bx in 0..blocks_x {
-            let block_pixels = source_image.get_block(bx, by);
-
-            let (mut y_num, mut y_total) = (0u32, 0u64);
-            for pixel in &block_pixels {
-                y_num += 1;
-                y_total += u64::from(luma(*pixel));
-            }
-
-            let max_std_dev = ert::compute_block_max_std_dev(&block_pixels, 4, 4, 3);
-
-            let mut yl = max_std_dev / ULTRASMOOTH_BLOCK_STD_DEV_THRESHOLD;
-            yl = clamp(yl, 0.0, 1.0);
-            yl *= yl;
-
-            let y_avg = y_total as f32 / y_num as f32;
-
-            if !(DARK_THRESHOLD..BRIGHT_THRESHOLD).contains(&y_avg) {
-                yl = 1.0;
-            }
-
-            let k = ((yl * 255.0 + 0.5) as i32).min(255);
-
-            vis.values[(bx + by * blocks_x) as usize] = k as u8;
-        }
-    }
-
-    {
-        let mut next = vis.values.clone();
-        for y in 0..vis.height {
-            for x in 0..vis.width {
-                let mut m = 0i32;
-                for dy in -1..=1 {
-                    for dx in -1..=1 {
-                        if vis.get_clamped(x + dx, y + dy) == 255 {
-                            m = m.max(i32::from(vis.get_clamped(x + dx, y + dy)));
-                        }
+    for y in 0..vis.height {
+        for x in 0..vis.width {
+            let mut m = 0i32;
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    if vis.get_clamped(x + dx, y + dy) == 255 {
+                        m = m.max(i32::from(vis.get_clamped(x + dx, y + dy)));
                     }
                 }
-                next[(x + y * vis.width) as usize] = m as u8;
             }
+            scratch[(x + y * vis.width) as usize] = m as u8;
         }
-        vis.values = next;
     }
+    std::mem::swap(&mut vis.values, &mut scratch);
 
     for _pass in 0..32 {
-        let mut next = vis.values.clone();
+        scratch.copy_from_slice(&vis.values);
         for y in 0..vis.height {
             for x in 0..vis.width {
                 if vis.get_clamped(x, y) < 255 {
@@ -427,15 +403,16 @@ fn compute_block_mse_scales(
                         }
                     }
                     if m >= 5 {
-                        next[(x + y * vis.width) as usize] = 255;
+                        scratch[(x + y * vis.width) as usize] = 255;
                     }
                 }
             }
         }
-        vis.values = next;
+        std::mem::swap(&mut vis.values, &mut scratch);
     }
 
-    let mut orig = vis.values.clone();
+    let mut orig = scratch;
+    orig.copy_from_slice(&vis.values);
 
     let mut filled_pixels: Vec<(i32, i32)> = Vec::with_capacity(256);
     for by in 0..vis.height {
@@ -475,14 +452,69 @@ fn compute_block_mse_scales(
         total_ultrasmooth_blocks += u32::from(is_ultrasmooth);
     }
 
+    #[cfg(feature = "std")]
     if rdo_debug_output {
-        println!(
-            "Total ultrasmooth blocks: {:3.2}%",
+        let pct = if total_blocks != 0 {
             total_ultrasmooth_blocks as f32 * 100.0 / total_blocks as f32
-        );
+        } else {
+            0.0
+        };
+        println!("Total ultrasmooth blocks: {pct:3.2}%");
     }
+    #[cfg(not(feature = "std"))]
+    let _ = (rdo_debug_output, total_ultrasmooth_blocks);
 
     block_mse_scales
+}
+
+/// For each block, the scale the rate-distortion pass gives its error when the block lies in a
+/// large, very smooth region of the image (120), or -1 for the pass to work one out.
+fn compute_block_mse_scales(
+    source_image: &Image,
+    blocks_x: u32,
+    blocks_y: u32,
+    total_blocks: u32,
+    rdo_debug_output: bool,
+) -> Vec<f32> {
+    const ULTRASMOOTH_BLOCK_STD_DEV_THRESHOLD: f32 = 2.9;
+    const DARK_THRESHOLD: f32 = 13.0;
+    const BRIGHT_THRESHOLD: f32 = 222.0;
+
+    let mut vis = BlockMask {
+        width: blocks_x as i32,
+        height: blocks_y as i32,
+        values: vec![0u8; total_blocks as usize],
+    };
+
+    for by in 0..blocks_y {
+        for bx in 0..blocks_x {
+            let block_pixels = source_image.get_block(bx, by);
+
+            let (mut y_num, mut y_total) = (0u32, 0u64);
+            for pixel in &block_pixels {
+                y_num += 1;
+                y_total += u64::from(luma(*pixel));
+            }
+
+            let max_std_dev = ert::compute_block_max_std_dev(&block_pixels, 4, 4, 3);
+
+            let mut yl = max_std_dev / ULTRASMOOTH_BLOCK_STD_DEV_THRESHOLD;
+            yl = clamp(yl, 0.0, 1.0);
+            yl *= yl;
+
+            let y_avg = y_total as f32 / y_num as f32;
+
+            if !(DARK_THRESHOLD..BRIGHT_THRESHOLD).contains(&y_avg) {
+                yl = 1.0;
+            }
+
+            let k = ((yl * 255.0 + 0.5) as i32).min(255);
+
+            vis.values[(bx + by * blocks_x) as usize] = k as u8;
+        }
+    }
+
+    finalize_block_mse_scales(vis, total_blocks, rdo_debug_output)
 }
 
 /// What the unpackers handed to the rate-distortion pass go by: `unpacker_funcs`.
@@ -491,6 +523,8 @@ struct UnpackerFuncs {
     mode: Bc1ApproxMode,
     allow_3color_mode: bool,
     use_bc1_3color_mode_for_black: bool,
+    use_hq_bc345: bool,
+    bc345_mode_mask: u32,
 }
 
 impl UnpackerFuncs {
@@ -532,14 +566,40 @@ impl UnpackerFuncs {
         true
     }
 
-    // TODO: Enforce 6/8 color constraints
-    fn unpack_bc4_block(block: &[u8], pixels: &mut [ColorRgba]) -> bool {
+    fn unpack_bc4_block(self, block: &[u8], pixels: &mut [ColorRgba]) -> bool {
+        let block: &[u8; 8] = block.try_into().expect("a BC4 block");
+        if self.use_hq_bc345 {
+            let mode = if block[0] > block[1] {
+                rgbcx::BC4_USE_MODE8_FLAG
+            } else {
+                rgbcx::BC4_USE_MODE6_FLAG
+            };
+            if self.bc345_mode_mask & mode == 0 {
+                return false;
+            }
+        }
         pixels.fill([0; 4]);
-        rgbcx::unpack_bc4(
-            block.try_into().expect("a BC4 block"),
-            pixels.as_flattened_mut(),
-            4,
-        );
+        rgbcx::unpack_bc4(block, pixels.as_flattened_mut(), 4);
+        true
+    }
+
+    fn unpack_bc4s_block(self, block: &[u8], pixels: &mut [ColorRgba]) -> bool {
+        let block: &[u8; 8] = block.try_into().expect("a BC4_SNORM block");
+        if self.use_hq_bc345 {
+            let mode = if (block[0] as i8) > (block[1] as i8) {
+                rgbcx::BC4_USE_MODE8_FLAG
+            } else {
+                rgbcx::BC4_USE_MODE6_FLAG
+            };
+            if self.bc345_mode_mask & mode == 0 {
+                return false;
+            }
+        }
+        let mut signed = [0i8; 16];
+        rgbcx::unpack_bc4s(block, &mut signed, 1);
+        for (dst, &s) in pixels.iter_mut().zip(&signed) {
+            *dst = [(s as u8).wrapping_add(128), 0, 0, 0];
+        }
         true
     }
 
@@ -552,21 +612,29 @@ impl UnpackerFuncs {
 }
 
 /// Why [`RdoBcEncoder::encode`] could not pack an image.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum EncodeError {
     /// There is no image, or it has no blocks.
     NoImage,
-    /// The BC7 settings leave no mode that can pack a block.
+    /// The BC7 or BC3/BC4/BC5 mode mask leaves no mode that can pack a block.
     NoMode,
+    /// A BC4 or BC5 channel index (`bc45_channel0` or `bc45_channel1`) is not 0, 1, 2 or 3.
+    BadChannel(u32),
 }
 
 impl std::fmt::Display for EncodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            EncodeError::NoImage => "there is no image to pack, or it has no blocks",
-            EncodeError::NoMode => "the BC7 settings leave no mode that can pack a block",
-        })
+        match self {
+            EncodeError::NoImage => f.write_str("there is no image to pack, or it has no blocks"),
+            EncodeError::NoMode => f.write_str("the settings leave no mode that can pack a block"),
+            EncodeError::BadChannel(channel) => {
+                write!(
+                    f,
+                    "channel {channel} is out of range for RGBA pixels (0..4)"
+                )
+            }
+        }
     }
 }
 
@@ -584,7 +652,7 @@ pub struct RdoBcEncoder {
     total_blocks: u32,
     bytes_per_block: u32,
     pixel_format_bpp: u32,
-    total_texels: u32,
+    total_texels: u64,
     // (The C++ looks for alpha in the image but never keeps what it finds, so this stays false
     // and bc7enc's settings for images with alpha are never used. Kept, as the blocks depend
     // on it.)
@@ -597,6 +665,23 @@ pub struct RdoBcEncoder {
     rgbcx_encoder: Rgbcx,
     bc7enc_encoder: Bc7Enc,
     bc7e_encoder: Bc7e,
+}
+
+impl std::fmt::Debug for RdoBcEncoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RdoBcEncoder")
+            .field("params", &self.params)
+            .field("orig_width", &self.orig_width)
+            .field("orig_height", &self.orig_height)
+            .field("blocks_x", &self.blocks_x)
+            .field("blocks_y", &self.blocks_y)
+            .field("total_blocks", &self.total_blocks)
+            .field("bytes_per_block", &self.bytes_per_block)
+            .field("pixel_format_bpp", &self.pixel_format_bpp)
+            .field("total_texels", &self.total_texels)
+            .field("total_modified", &self.total_modified)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for RdoBcEncoder {
@@ -673,11 +758,40 @@ impl RdoBcEncoder {
     ///
     /// # Errors
     ///
-    /// [`EncodeError::NoImage`] when there is no image or it has no blocks, and
-    /// [`EncodeError::NoMode`] when the BC7 settings leave no mode that can pack a block.
+    /// [`EncodeError::NoImage`] when there is no image or it has no blocks,
+    /// [`EncodeError::BadChannel`] when `bc45_channel0` or `bc45_channel1` is `>= 4` for a BC4 or
+    /// BC5 format, and [`EncodeError::NoMode`] when the BC7 or BC3/BC4/BC5 mode mask leaves no
+    /// mode that can pack a block.
     pub fn encode(&mut self) -> Result<(), EncodeError> {
         if self.packed_image.is_empty() {
             return Err(EncodeError::NoImage);
+        }
+        if matches!(
+            self.params.format,
+            BlockFormat::Bc4 | BlockFormat::Bc4Signed | BlockFormat::Bc5 | BlockFormat::Bc5Signed
+        ) && self.params.bc45_channel0 >= 4
+        {
+            return Err(EncodeError::BadChannel(self.params.bc45_channel0));
+        }
+        if matches!(
+            self.params.format,
+            BlockFormat::Bc5 | BlockFormat::Bc5Signed
+        ) && self.params.bc45_channel1 >= 4
+        {
+            return Err(EncodeError::BadChannel(self.params.bc45_channel1));
+        }
+        if self.params.use_hq_bc345
+            && matches!(
+                self.params.format,
+                BlockFormat::Bc3
+                    | BlockFormat::Bc4
+                    | BlockFormat::Bc4Signed
+                    | BlockFormat::Bc5
+                    | BlockFormat::Bc5Signed
+            )
+            && (self.params.bc345_mode_mask & rgbcx::BC4_USE_ALL_MODES) == 0
+        {
+            return Err(EncodeError::NoMode);
         }
 
         self.init_encoder_params();
@@ -702,13 +816,28 @@ impl RdoBcEncoder {
     /// The blocks as they were before the rate-distortion pass.
     #[must_use]
     pub fn prerdo_blocks(&self) -> &[u8] {
-        &self.prerdo_packed_image
+        if self.prerdo_packed_image.is_empty() {
+            &self.packed_image
+        } else {
+            &self.prerdo_packed_image
+        }
     }
 
     /// The packed blocks, in rows from the top.
     #[must_use]
     pub fn blocks(&self) -> &[u8] {
         &self.packed_image
+    }
+
+    /// Consumes the encoder and returns the packed blocks without copying.
+    #[must_use]
+    pub fn into_blocks(self) -> Vec<u8> {
+        self.packed_image
+    }
+
+    /// Takes the packed blocks out of the encoder without dropping its cached lookup tables.
+    pub(crate) fn take_blocks(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.packed_image)
     }
 
     /// The format packed.
@@ -749,8 +878,8 @@ impl RdoBcEncoder {
 
     /// The size of all the blocks in bytes.
     #[must_use]
-    pub fn total_blocks_size_in_bytes(&self) -> u32 {
-        self.total_blocks * self.bytes_per_block
+    pub fn total_blocks_size_in_bytes(&self) -> usize {
+        (self.total_blocks as usize).saturating_mul(self.bytes_per_block as usize)
     }
 
     /// The size of a block in bytes: 8 or 16.
@@ -767,7 +896,7 @@ impl RdoBcEncoder {
 
     /// How many pixels the blocks cover, padding included.
     #[must_use]
-    pub fn total_texels(&self) -> u32 {
+    pub fn total_texels(&self) -> u64 {
         self.total_texels
     }
 
@@ -862,29 +991,82 @@ impl RdoBcEncoder {
     }
 
     fn init_source_image(&mut self, orig_source_image: &Image) {
-        self.pixel_format_bpp = self.params.format.bytes_per_block() / 2;
-        self.bytes_per_block = (16 * self.pixel_format_bpp) / 8;
-
-        self.orig_width = orig_source_image.width;
-        self.orig_height = orig_source_image.height;
-
-        self.source_image = if self.params.y_flip {
-            orig_source_image.flipped_y()
-        } else {
-            orig_source_image.clone()
+        let orig_w = orig_source_image.width;
+        let orig_h = orig_source_image.height;
+        let Some(orig_pixels) = crate::image::checked_pixel_count(orig_w, orig_h) else {
+            return;
         };
+        if orig_w == 0 || orig_h == 0 || orig_source_image.pixels.len() != orig_pixels {
+            return;
+        }
+        let (Some(padded_w), Some(padded_h)) = (orig_w.checked_add(3), orig_h.checked_add(3))
+        else {
+            return;
+        };
+        let (padded_w, padded_h) = (padded_w & !3, padded_h & !3);
+        let bytes_per_block = self.params.format.bytes_per_block();
+        let blocks_x = padded_w / 4;
+        let blocks_y = padded_h / 4;
+        let Some(total_blocks) = blocks_x.checked_mul(blocks_y) else {
+            return;
+        };
+        let Some(packed_bytes) = usize::try_from(total_blocks)
+            .ok()
+            .and_then(|b| b.checked_mul(bytes_per_block as usize))
+        else {
+            return;
+        };
+        let Some(padded_image) = Image::try_new(padded_w, padded_h) else {
+            return;
+        };
+        let mut packed_image = Vec::new();
+        if packed_image.try_reserve_exact(packed_bytes).is_err() {
+            return;
+        }
+        packed_image.resize(packed_bytes, 0);
 
-        self.source_image.crop_dup_borders(
-            (self.source_image.width + 3) & !3,
-            (self.source_image.height + 3) & !3,
-        );
+        self.pixel_format_bpp = bytes_per_block / 2;
+        self.bytes_per_block = (16 * self.pixel_format_bpp) / 8;
+        self.orig_width = orig_w;
+        self.orig_height = orig_h;
 
-        self.blocks_x = self.source_image.width / 4;
-        self.blocks_y = self.source_image.height / 4;
-        self.total_blocks = self.blocks_x * self.blocks_y;
-        self.total_texels = self.total_blocks * 16;
+        if padded_w == orig_w && padded_h == orig_h {
+            drop(padded_image);
+            self.source_image = if self.params.y_flip {
+                orig_source_image.flipped_y()
+            } else {
+                orig_source_image.clone()
+            };
+        } else {
+            let mut dst = padded_image;
+            let src_stride = orig_w as usize;
+            let dst_stride = padded_w as usize;
+            for y in 0..orig_h as usize {
+                let src_y = if self.params.y_flip {
+                    orig_h as usize - 1 - y
+                } else {
+                    y
+                };
+                dst.pixels[y * dst_stride..y * dst_stride + src_stride].copy_from_slice(
+                    &orig_source_image.pixels[src_y * src_stride..(src_y + 1) * src_stride],
+                );
+                let last_px = dst.pixels[y * dst_stride + src_stride - 1];
+                dst.pixels[y * dst_stride + src_stride..(y + 1) * dst_stride].fill(last_px);
+            }
+            for y in orig_h as usize..padded_h as usize {
+                dst.pixels.copy_within(
+                    (orig_h as usize - 1) * dst_stride..orig_h as usize * dst_stride,
+                    y * dst_stride,
+                );
+            }
+            self.source_image = dst;
+        }
 
-        self.packed_image = vec![0u8; self.total_blocks as usize * self.bytes_per_block as usize];
+        self.blocks_x = blocks_x;
+        self.blocks_y = blocks_y;
+        self.total_blocks = total_blocks;
+        self.total_texels = u64::from(total_blocks) * 16;
+        self.packed_image = packed_image;
     }
 
     /// Packs every block; [`EncodeError::NoMode`] if a block could not be packed with the
@@ -918,6 +1100,7 @@ impl RdoBcEncoder {
 
     /// Packs a row of blocks; [`EncodeError::NoMode`] if a block could not be packed with the
     /// settings.
+    #[allow(clippy::too_many_lines)]
     fn encode_row(&self, by: u32, row: &mut [u8]) -> Result<(), EncodeError> {
         let params = &self.params;
         for (bx, block) in row
@@ -976,6 +1159,23 @@ impl RdoBcEncoder {
                         rgbcx::encode_bc4(block, channel, 4);
                     }
                 }
+                BlockFormat::Bc4Signed => {
+                    let block: &mut [u8; 8] = block.try_into().expect("8 bytes");
+                    let ch = params.bc45_channel0 as usize;
+                    let signed: [i8; 16] = pixels.map(|px| px[ch].wrapping_sub(128) as i8);
+                    if params.use_hq_bc345 {
+                        rgbcx::encode_bc4s_hq(
+                            block,
+                            &signed,
+                            1,
+                            params.bc345_search_rad,
+                            params.bc345_mode_mask,
+                            None,
+                        );
+                    } else {
+                        rgbcx::encode_bc4s(block, &signed, 1);
+                    }
+                }
                 BlockFormat::Bc5 => {
                     let block: &mut [u8; 16] = block.try_into().expect("16 bytes");
                     if params.use_hq_bc345 {
@@ -998,6 +1198,29 @@ impl RdoBcEncoder {
                         );
                     }
                 }
+                BlockFormat::Bc5Signed => {
+                    let block: &mut [u8; 16] = block.try_into().expect("16 bytes");
+                    let (ch0, ch1) = (params.bc45_channel0 as usize, params.bc45_channel1 as usize);
+                    let signed: [[i8; 2]; 16] = pixels.map(|px| {
+                        [
+                            px[ch0].wrapping_sub(128) as i8,
+                            px[ch1].wrapping_sub(128) as i8,
+                        ]
+                    });
+                    if params.use_hq_bc345 {
+                        rgbcx::encode_bc5s_hq(
+                            block,
+                            signed.as_flattened(),
+                            0,
+                            1,
+                            2,
+                            params.bc345_search_rad,
+                            params.bc345_mode_mask,
+                        );
+                    } else {
+                        rgbcx::encode_bc5s(block, signed.as_flattened(), 0, 1, 2);
+                    }
+                }
                 BlockFormat::Bc7 => {
                     let block: &mut [u8; 16] = block.try_into().expect("16 bytes");
                     if params.use_bc7e {
@@ -1017,7 +1240,7 @@ impl RdoBcEncoder {
     }
 
     // (One pass, step for step as the original's, its state shared throughout.)
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::neg_cmp_op_on_partial_ord)]
     fn postprocess_rdo(&mut self) {
         // What each strip does: the passes over it, each with its settings, where in a block it
         // starts and how many bytes it goes over, the channels, the pixels, the unpacker, and
@@ -1037,16 +1260,18 @@ impl RdoBcEncoder {
             Bc1,
             Bc2Alpha,
             Bc4,
+            Bc4Signed,
             Bc7,
         }
         const MIN_RDO_MULTITHREADING_BLOCKS: u32 = 4096;
-        self.prerdo_packed_image = self.packed_image.clone();
         self.total_modified = [0; 2];
 
-        // Post-process the data with Rate Distortion Optimization
-        if self.params.rdo_lambda <= 0.0 {
+        // Post-process the data with Rate Distortion Optimization (guards NaN as well as <= 0).
+        if !(self.params.rdo_lambda > 0.0) {
+            self.prerdo_packed_image.clear();
             return;
         }
+        self.prerdo_packed_image = self.packed_image.clone();
 
         let params = self.params;
         let total_blocks = self.total_blocks;
@@ -1055,7 +1280,7 @@ impl RdoBcEncoder {
             && params.rdo_max_threads > 1
             && total_blocks >= MIN_RDO_MULTITHREADING_BLOCKS
         {
-            params.rdo_max_threads
+            params.rdo_max_threads.min(total_blocks).min(256)
         } else {
             1
         };
@@ -1104,6 +1329,8 @@ impl RdoBcEncoder {
             allow_3color_mode: params.use_bc1_3color_mode,
             use_bc1_3color_mode_for_black: params.use_bc1_3color_mode_for_black,
             mode: params.bc1_mode,
+            use_hq_bc345: params.use_hq_bc345,
+            bc345_mode_mask: params.bc345_mode_mask,
         };
 
         // (For the formats that scale the error of very smooth blocks.)
@@ -1153,13 +1380,18 @@ impl RdoBcEncoder {
                     counter: 0,
                 }]
             }
-            BlockFormat::Bc5 => {
-                // BC5 RDO - One BC4 block for R followed by one BC4 block for G
+            BlockFormat::Bc5 | BlockFormat::Bc5Signed => {
+                // BC5 RDO - One BC4 block for channel 0 followed by one BC4 block for channel 1
                 ert_p.lookback_window_size = params.lookback_window_size.max(16);
 
-                // (Red and green, whatever the two channels packed are.)
-                block_pixels_first = single_channel(0);
-                block_pixels_second = single_channel(1);
+                // (Red and green by default, matching bc7enc_rdo, unless opted in.)
+                let (ch0, ch1) = if params.rdo_use_selected_bc45_channels {
+                    (params.bc45_channel0 as usize, params.bc45_channel1 as usize)
+                } else {
+                    (0, 1)
+                };
+                block_pixels_first = single_channel(ch0);
+                block_pixels_second = single_channel(ch1);
 
                 ert_p.color_weights[1] = 0;
                 ert_p.color_weights[2] = 0;
@@ -1170,6 +1402,12 @@ impl RdoBcEncoder {
                         lerp(10.0, 30.0, min_f(1.0, ert_p.lambda / 4.0));
                 }
 
+                let unpacker = if params.format == BlockFormat::Bc5Signed {
+                    Unpacker::Bc4Signed
+                } else {
+                    Unpacker::Bc4
+                };
+
                 vec![
                     Pass {
                         offset: 0,
@@ -1177,7 +1415,7 @@ impl RdoBcEncoder {
                         num_comps: 1,
                         pixels: &block_pixels_first,
                         params: ert_p,
-                        unpacker: Unpacker::Bc4,
+                        unpacker,
                         use_scales: false,
                         counter: 0,
                     },
@@ -1187,14 +1425,14 @@ impl RdoBcEncoder {
                         num_comps: 1,
                         pixels: &block_pixels_second,
                         params: ert_p,
-                        unpacker: Unpacker::Bc4,
+                        unpacker,
                         use_scales: false,
                         counter: 1,
                     },
                 ]
             }
-            BlockFormat::Bc4 => {
-                // BC4 RDO - One BC4 block for R
+            BlockFormat::Bc4 | BlockFormat::Bc4Signed => {
+                // BC4 RDO - One BC4 block
                 ert_p.color_weights[1] = 0;
                 ert_p.color_weights[2] = 0;
                 ert_p.color_weights[3] = 0;
@@ -1204,14 +1442,25 @@ impl RdoBcEncoder {
                         lerp(10.0, 30.0, min_f(1.0, ert_p.lambda / 4.0));
                 }
 
-                // (Against the red of the pixels, whatever the channel packed is.)
+                let target_pixels: &[ColorRgba] =
+                    if params.rdo_use_selected_bc45_channels && params.bc45_channel0 != 0 {
+                        block_pixels_first = single_channel(params.bc45_channel0 as usize);
+                        &block_pixels_first
+                    } else {
+                        &block_pixels
+                    };
+
                 vec![Pass {
                     offset: 0,
                     size: 8,
                     num_comps: 1,
-                    pixels: &block_pixels,
+                    pixels: target_pixels,
                     params: ert_p,
-                    unpacker: Unpacker::Bc4,
+                    unpacker: if params.format == BlockFormat::Bc4Signed {
+                        Unpacker::Bc4Signed
+                    } else {
+                        Unpacker::Bc4
+                    },
                     use_scales: false,
                     counter: 0,
                 }]
@@ -1327,7 +1576,7 @@ impl RdoBcEncoder {
                         None
                     };
                     let blocks = &mut strip[pass.offset..];
-                    match pass.unpacker {
+                    let _ = match pass.unpacker {
                         Unpacker::Bc1 => ert::reduce_entropy(
                             blocks,
                             num_blocks as u32,
@@ -1367,7 +1616,21 @@ impl RdoBcEncoder {
                             pixels,
                             &pass.params,
                             &mut total_modified_local,
-                            |block, pixels, _| UnpackerFuncs::unpack_bc4_block(block, pixels),
+                            |block, pixels, _| block_unpackers.unpack_bc4_block(block, pixels),
+                            scales,
+                        ),
+                        Unpacker::Bc4Signed => ert::reduce_entropy(
+                            blocks,
+                            num_blocks as u32,
+                            stride,
+                            pass.size,
+                            4,
+                            4,
+                            pass.num_comps,
+                            pixels,
+                            &pass.params,
+                            &mut total_modified_local,
+                            |block, pixels, _| block_unpackers.unpack_bc4s_block(block, pixels),
                             scales,
                         ),
                         Unpacker::Bc7 => ert::reduce_entropy(
@@ -1401,7 +1664,7 @@ impl RdoBcEncoder {
     /// which the encoders do not make.
     #[must_use]
     pub fn unpack_blocks(&self) -> Option<Image> {
-        let mut unpacked_image = Image::new(self.blocks_x * 4, self.blocks_y * 4);
+        let mut unpacked_image = Image::try_new(self.blocks_x * 4, self.blocks_y * 4)?;
         if self.total_blocks == 0 {
             return Some(unpacked_image);
         }
@@ -1442,6 +1705,13 @@ impl RdoBcEncoder {
                                 4,
                             );
                         }
+                        BlockFormat::Bc4Signed => {
+                            let mut signed = [0i8; 16];
+                            rgbcx::unpack_bc4s(as_block(block), &mut signed, 1);
+                            for (dst, &s) in unpacked_pixels.iter_mut().zip(&signed) {
+                                dst[0] = (s as u8).wrapping_add(128);
+                            }
+                        }
                         BlockFormat::Bc5 => {
                             rgbcx::unpack_bc5(
                                 as_block(block),
@@ -1450,6 +1720,14 @@ impl RdoBcEncoder {
                                 1,
                                 4,
                             );
+                        }
+                        BlockFormat::Bc5Signed => {
+                            let mut signed = [[0i8; 2]; 16];
+                            rgbcx::unpack_bc5s(as_block(block), signed.as_flattened_mut(), 0, 1, 2);
+                            for (dst, &[s0, s1]) in unpacked_pixels.iter_mut().zip(&signed) {
+                                dst[0] = (s0 as u8).wrapping_add(128);
+                                dst[1] = (s1 as u8).wrapping_add(128);
+                            }
                         }
                         BlockFormat::Bc7 => {
                             if !bc7decomp::unpack_bc7(as_block(block), &mut unpacked_pixels) {
@@ -1543,7 +1821,9 @@ mod tests {
             BlockFormat::Bc2,
             BlockFormat::Bc3,
             BlockFormat::Bc4,
+            BlockFormat::Bc4Signed,
             BlockFormat::Bc5,
+            BlockFormat::Bc5Signed,
             BlockFormat::Bc7,
         ] {
             let mut params = RdoBcParams::new();
@@ -1560,8 +1840,8 @@ mod tests {
             let channels: &[usize] = match format {
                 BlockFormat::Bc1 => &[0, 1, 2],
                 BlockFormat::Bc2 | BlockFormat::Bc3 | BlockFormat::Bc7 => &[0, 1, 2, 3],
-                BlockFormat::Bc4 => &[0],
-                BlockFormat::Bc5 => &[0, 1],
+                BlockFormat::Bc4 | BlockFormat::Bc4Signed => &[0],
+                BlockFormat::Bc5 | BlockFormat::Bc5Signed => &[0, 1],
             };
             let (source, got) = (encoder.source_image().pixel(50, 40), unpacked.pixel(50, 40));
             for &c in channels {
@@ -1675,5 +1955,15 @@ mod tests {
         assert_eq!(mask.flood_fill(0, 0, &mut filled), 0);
         assert_eq!(mask.flood_fill(4, 0, &mut filled), 2);
         assert!(!mask.values.contains(&0));
+
+        // Coordinates beyond i16::MAX (32,767) are filled without i16 truncation.
+        let mut wide = BlockMask {
+            width: 40_000,
+            height: 2,
+            values: vec![0; 80_000],
+        };
+        let mut wide_filled = Vec::new();
+        assert_eq!(wide.flood_fill(0, 0, &mut wide_filled), 80_000);
+        assert_eq!(wide_filled.len(), 80_000);
     }
 }

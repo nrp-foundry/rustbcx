@@ -10,6 +10,7 @@
 //! It works on any block format: the caller hands over [`reduce_entropy`] a function that
 //! unpacks a block, and the pixels the blocks were packed from.
 
+use crate::bc6h::{RgbHalf, float_to_half, half_to_float};
 use crate::bc7decomp::ColorRgba;
 
 const MAX_BLOCK_PIXELS: usize = 12 * 12;
@@ -401,6 +402,7 @@ const HASH_SIZE: usize = 8192;
 #[allow(clippy::verbose_bit_mask)]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 #[allow(clippy::large_stack_arrays)]
+#[must_use]
 pub fn reduce_entropy<F>(
     blocks: &mut [u8],
     num_blocks: u32,
@@ -419,6 +421,9 @@ where
     F: FnMut(&[u8], &mut [ColorRgba], u32) -> bool,
 {
     // (Where the C++ only asserts, this says no as well.)
+    if params.lambda.is_nan() || params.lambda < 0.0 {
+        return false;
+    }
     if total_block_stride_in_bytes == 0
         || block_size_to_optimize_in_bytes == 0
         || total_block_stride_in_bytes < block_size_to_optimize_in_bytes
@@ -450,7 +455,12 @@ where
         return false;
     }
 
-    let total_block_pixels = block_width * block_height;
+    if block_width == 0 || block_height == 0 {
+        return false;
+    }
+    let Some(total_block_pixels) = block_width.checked_mul(block_height) else {
+        return false;
+    };
     if total_block_pixels as usize > MAX_BLOCK_PIXELS {
         return false;
     }
@@ -459,11 +469,34 @@ where
     let size = block_size_to_optimize_in_bytes as usize;
     let block_pixel_count = total_block_pixels as usize;
 
+    if num_blocks > 0 {
+        let Some(min_blocks_len) = (num_blocks as usize - 1)
+            .checked_mul(stride)
+            .and_then(|last| last.checked_add(size))
+        else {
+            return false;
+        };
+        if blocks.len() < min_blocks_len {
+            return false;
+        }
+        let Some(min_pixels_len) = (num_blocks as usize).checked_mul(block_pixel_count) else {
+            return false;
+        };
+        if block_pixels.len() < min_pixels_len {
+            return false;
+        }
+    }
+    if let Some(scales) = block_mse_scales
+        && scales.len() < num_blocks as usize
+    {
+        return false;
+    }
+
     let total_blocks_to_check =
         (params.lookback_window_size / total_block_stride_in_bytes).max(1) as i32;
 
-    let mut len_hist = vec![0u32; MAX_BLOCK_SIZE_IN_BYTES + 1];
-    let mut second_len_hist = vec![0u32; MAX_BLOCK_SIZE_IN_BYTES + 1];
+    let mut len_hist = [0u32; MAX_BLOCK_SIZE_IN_BYTES + 1];
+    let mut second_len_hist = [0u32; MAX_BLOCK_SIZE_IN_BYTES + 1];
     let mut total_second_matches = 0u32;
 
     let mut prev_match_window_ofs_to_favor_cont = -1i32;
@@ -905,11 +938,14 @@ where
         }
     } // block_index
 
+    #[cfg(feature = "std")]
     if params.debug_output {
-        println!(
-            "Total smooth blocks: {:3.2}%",
+        let smooth_pct = if num_blocks != 0 {
             total_smooth_blocks as f32 * 100.0 / num_blocks as f32
-        );
+        } else {
+            0.0
+        };
+        println!("Total smooth blocks: {smooth_pct:3.2}%");
 
         println!("Match length histogram:");
         for i in MIN_MATCH_LEN..=block_size_to_optimize_in_bytes {
@@ -924,12 +960,13 @@ where
             );
         }
 
-        println!(
-            "Total second matches: {} {:3.2}%",
-            total_second_matches,
+        let second_pct = if num_blocks != 0 {
             total_second_matches as f32 * 100.0 / num_blocks as f32
-        );
-        println!("Secod match length histogram:");
+        } else {
+            0.0
+        };
+        println!("Total second matches: {total_second_matches} {second_pct:3.2}%");
+        println!("Second match length histogram:");
         for i in MIN_MATCH_LEN..=block_size_to_optimize_in_bytes {
             print!(
                 "{}{}",
@@ -942,6 +979,637 @@ where
             );
         }
     }
+    #[cfg(not(feature = "std"))]
+    let _ = (
+        &len_hist,
+        &second_len_hist,
+        total_second_matches,
+        total_smooth_blocks,
+    );
+
+    true
+}
+
+/// Maps an IEEE-754 half-float component into a monotonic perceptual scale (`~[-1024, 1024]`,
+/// with `1.0 -> 256.0`, `64` units per EV stop, and a smooth linear toe near zero) so HDR
+/// rate-distortion optimization matches LDR `[0, 255]` `lambda` sensitivity across dark detail
+/// and bright highlights.
+#[inline]
+pub(crate) fn hdr_perceptual_value(half: u16) -> f32 {
+    let value = half_to_float(half);
+    if value.is_nan() || value == 0.0 {
+        return 0.0;
+    }
+    let scaled = (1.0 + value.abs().min(65504.0) * 15.0).min(65504.0);
+    let encoded = float_to_half(scaled).min(0x7bff);
+    let mag = f32::from(encoded.saturating_sub(0x3c00)) * (1.0 / 16.0);
+    if half & 0x8000 != 0 { -mag } else { mag }
+}
+
+/// Perceptual Rec. 709 luma of an HDR `RgbHalf` texel on `[0, ~512]` (used for ultrasmooth
+/// region detection on HDR images).
+#[inline]
+pub(crate) fn hdr_perceptual_luma(pixel: RgbHalf) -> f32 {
+    let r = hdr_perceptual_value(pixel[0]).abs();
+    let g = hdr_perceptual_value(pixel[1]).abs();
+    let b = hdr_perceptual_value(pixel[2]).abs();
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+/// Largest channel standard deviation across `pixels` (`block_width * block_height` HDR texels)
+/// in perceptual half-float space.
+pub(crate) fn compute_hdr_block_max_std_dev(
+    pixels: &[RgbHalf],
+    block_width: u32,
+    block_height: u32,
+) -> f32 {
+    let count = (block_width * block_height) as usize;
+    if count == 0 {
+        return 0.0;
+    }
+    let mut mapped = [[0.0f32; 3]; MAX_BLOCK_PIXELS];
+    for (dst, &src) in mapped[..count].iter_mut().zip(&pixels[..count]) {
+        *dst = [
+            hdr_perceptual_value(src[0]),
+            hdr_perceptual_value(src[1]),
+            hdr_perceptual_value(src[2]),
+        ];
+    }
+    compute_mapped_hdr_std_dev(&mapped[..count])
+}
+
+fn compute_mapped_hdr_std_dev(mapped: &[[f32; 3]]) -> f32 {
+    let n = mapped.len() as f64;
+    if n == 0.0 {
+        return 0.0;
+    }
+    let mut max_std = 0.0f32;
+    for c in 0..3 {
+        let mut sum = 0.0f64;
+        let mut sum2 = 0.0f64;
+        for px in mapped {
+            let v = f64::from(px[c]);
+            sum += v;
+            sum2 += v * v;
+        }
+        let var = (n * sum2 - sum * sum).max(0.0);
+        let std = (var.sqrt() / n) as f32;
+        if max_std < std {
+            max_std = std;
+        }
+    }
+    max_std
+}
+
+fn compute_hdr_block_mse(
+    pixels_a: &[[f32; 3]],
+    pixels_b: &[RgbHalf],
+    weights: &[u32; 4],
+    mse_scale: f32,
+    inv_weight_sum: f32,
+) -> f32 {
+    let mut total_err = 0.0f32;
+    let mut max_pixel_err = 0.0f32;
+    let (w0, w1, w2) = (weights[0] as f32, weights[1] as f32, weights[2] as f32);
+    for (a, &b) in pixels_a.iter().zip(pixels_b) {
+        let dr = a[0] - hdr_perceptual_value(b[0]);
+        let dg = a[1] - hdr_perceptual_value(b[1]);
+        let db = a[2] - hdr_perceptual_value(b[2]);
+        let px_err = dr * dr * w0 + dg * dg * w1 + db * db * w2;
+        total_err += px_err;
+        if max_pixel_err < px_err {
+            max_pixel_err = px_err;
+        }
+    }
+    0.75 * (total_err * mse_scale) + 0.25 * (max_pixel_err * inv_weight_sum)
+}
+
+/// Rate-distortion entropy reduction transform for HDR RGB block formats such as BC6H
+/// ([`crate::bc6h`], [`crate::bc6h_enc`]).
+///
+/// Operates identically to [`reduce_entropy`], substituting 3-channel half-float [`RgbHalf`]
+/// texels evaluated in a perceptual log-like half-float space (`params.color_weights[0..3]`
+/// weight red, green and blue; `params.color_weights[3]` is ignored).
+///
+/// Returns `false` if any parameter or slice length is out of range, or if an input block
+/// fails to unpack via `unpack_block`.
+#[allow(clippy::verbose_bit_mask)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::large_stack_arrays)]
+#[must_use]
+pub fn reduce_entropy_hdr<F>(
+    blocks: &mut [u8],
+    num_blocks: u32,
+    total_block_stride_in_bytes: u32,
+    block_size_to_optimize_in_bytes: u32,
+    block_width: u32,
+    block_height: u32,
+    block_pixels: &[RgbHalf],
+    params: &ReduceEntropyParams,
+    total_modified: &mut u32,
+    mut unpack_block: F,
+    block_mse_scales: Option<&[f32]>,
+) -> bool
+where
+    F: FnMut(&[u8], &mut [RgbHalf], u32) -> bool,
+{
+    if params.lambda.is_nan() || params.lambda < 0.0 {
+        return false;
+    }
+    if total_block_stride_in_bytes == 0
+        || block_size_to_optimize_in_bytes == 0
+        || total_block_stride_in_bytes < block_size_to_optimize_in_bytes
+    {
+        return false;
+    }
+    let total_color_weight = u64::from(params.color_weights[0])
+        + u64::from(params.color_weights[1])
+        + u64::from(params.color_weights[2]);
+    if total_color_weight == 0 {
+        return false;
+    }
+    if block_size_to_optimize_in_bytes < MIN_MATCH_LEN
+        || block_size_to_optimize_in_bytes as usize > MAX_BLOCK_SIZE_IN_BYTES
+    {
+        return false;
+    }
+    if block_width == 0 || block_height == 0 {
+        return false;
+    }
+    let Some(total_block_pixels) = block_width.checked_mul(block_height) else {
+        return false;
+    };
+    if total_block_pixels as usize > MAX_BLOCK_PIXELS {
+        return false;
+    }
+
+    let stride = total_block_stride_in_bytes as usize;
+    let size = block_size_to_optimize_in_bytes as usize;
+    let block_pixel_count = total_block_pixels as usize;
+
+    if num_blocks > 0 {
+        let Some(min_blocks_len) = (num_blocks as usize - 1)
+            .checked_mul(stride)
+            .and_then(|last| last.checked_add(size))
+        else {
+            return false;
+        };
+        if blocks.len() < min_blocks_len {
+            return false;
+        }
+        let Some(min_pixels_len) = (num_blocks as usize).checked_mul(block_pixel_count) else {
+            return false;
+        };
+        if block_pixels.len() < min_pixels_len {
+            return false;
+        }
+    }
+    if let Some(scales) = block_mse_scales
+        && scales.len() < num_blocks as usize
+    {
+        return false;
+    }
+
+    let inv_weight_sum = 1.0f32 / total_color_weight as f32;
+    let mse_scale = inv_weight_sum / total_block_pixels as f32;
+    let total_blocks_to_check =
+        (params.lookback_window_size / total_block_stride_in_bytes).max(1) as i32;
+
+    let mut len_hist = [0u32; MAX_BLOCK_SIZE_IN_BYTES + 1];
+    let mut second_len_hist = [0u32; MAX_BLOCK_SIZE_IN_BYTES + 1];
+    let mut total_second_matches = 0u32;
+    let mut prev_match_window_ofs_to_favor_cont = -1i32;
+    let mut total_smooth_blocks = 0u32;
+
+    let mut hash = [0u32; HASH_SIZE];
+    let mut src_mapped = [[0.0f32; 3]; MAX_BLOCK_PIXELS];
+    let mut decoded_block = [[0u16; 3]; MAX_BLOCK_PIXELS];
+    let mut decoded_trial_block = [[0u16; 3]; MAX_BLOCK_PIXELS];
+
+    for block_index in 0..num_blocks {
+        if block_index & 0xFF == 0 {
+            hash.fill(0);
+        }
+
+        let orig_at = block_index as usize * stride;
+        let pixels = &block_pixels[block_index as usize * block_pixel_count
+            ..(block_index as usize + 1) * block_pixel_count];
+        for (dst, &src) in src_mapped[..block_pixel_count].iter_mut().zip(pixels) {
+            *dst = [
+                hdr_perceptual_value(src[0]),
+                hdr_perceptual_value(src[1]),
+                hdr_perceptual_value(src[2]),
+            ];
+        }
+        let mapped_pixels = &src_mapped[..block_pixel_count];
+
+        if !unpack_block(
+            &blocks[orig_at..orig_at + size],
+            &mut decoded_block[..block_pixel_count],
+            block_index,
+        ) {
+            return false;
+        }
+
+        let cur_mse = compute_hdr_block_mse(
+            mapped_pixels,
+            &decoded_block[..block_pixel_count],
+            &params.color_weights,
+            mse_scale,
+            inv_weight_sum,
+        );
+
+        if params.skip_zero_mse_blocks && cur_mse == 0.0 {
+            continue;
+        }
+
+        let max_std_dev = compute_mapped_hdr_std_dev(mapped_pixels);
+        let mut yl = clampf(max_std_dev / params.max_smooth_block_std_dev, 0.0, 1.0);
+        yl *= yl;
+        let mut smooth_block_mse_scale = lerp(params.smooth_block_max_mse_scale, 1.0, yl);
+
+        if let Some(scales) = block_mse_scales
+            && scales[block_index as usize] > 0.0
+        {
+            smooth_block_mse_scale = scales[block_index as usize];
+        }
+
+        if smooth_block_mse_scale > 1.0 {
+            total_smooth_blocks += 1;
+        }
+
+        let cur_bits = LITERAL_BITS * block_size_to_optimize_in_bytes as f32;
+        let cur_t = cur_mse * smooth_block_mse_scale + cur_bits * params.lambda;
+
+        let first_block_to_check =
+            (block_index.wrapping_sub(total_blocks_to_check as u32) as i32).max(0);
+        let last_block_to_check = block_index as i32 - 1;
+
+        let mut best_block = [0u8; MAX_BLOCK_SIZE_IN_BYTES];
+        best_block[..size].copy_from_slice(&blocks[orig_at..orig_at + size]);
+        let mut orig_block = [0u8; MAX_BLOCK_SIZE_IN_BYTES];
+        orig_block[..size].copy_from_slice(&blocks[orig_at..orig_at + size]);
+
+        let mut best_t = cur_t;
+        let (
+            mut best_match_len,
+            mut best_match_src_window_ofs,
+            mut best_match_dst_window_ofs,
+            mut best_match_dst_block_ofs,
+        ) = (0u32, 0u32, 0u32, 0u32);
+        let mut best_match_bits = 0.0f32;
+
+        let thresh_ms_err = params.max_allowed_rms_increase_ratio
+            * params.max_allowed_rms_increase_ratio
+            * if cur_mse < 1.0 { 1.0 } else { cur_mse };
+
+        let mut prev_block_index = last_block_to_check;
+        while prev_block_index >= first_block_to_check {
+            let prev_at = prev_block_index as usize * stride;
+
+            let mut len = block_size_to_optimize_in_bytes;
+            while len >= MIN_MATCH_LEN {
+                if params.allow_relative_movement {
+                    for src_ofs in 0..=(block_size_to_optimize_in_bytes - len) {
+                        let src_match_window_ofs = (prev_block_index as u32)
+                            .wrapping_mul(total_block_stride_in_bytes)
+                            .wrapping_add(src_ofs);
+
+                        for dst_ofs in 0..=(block_size_to_optimize_in_bytes - len) {
+                            let dst_match_window_ofs = block_index
+                                .wrapping_mul(total_block_stride_in_bytes)
+                                .wrapping_add(dst_ofs);
+                            let match_dist =
+                                dst_match_window_ofs.wrapping_sub(src_match_window_ofs);
+
+                            let hs = hash_hsieh(
+                                &blocks[prev_at + src_ofs as usize
+                                    ..prev_at + (src_ofs + len) as usize],
+                                dst_ofs,
+                            );
+
+                            let (trial_match_bits, trial_total_bits);
+                            if src_match_window_ofs as i32 == prev_match_window_ofs_to_favor_cont
+                                && dst_ofs == 0
+                            {
+                                trial_match_bits = MATCH_CONTINUE_BITS;
+                                trial_total_bits = (block_size_to_optimize_in_bytes - len) as f32
+                                    * LITERAL_BITS
+                                    + MATCH_CONTINUE_BITS;
+                            } else {
+                                trial_match_bits =
+                                    compute_match_cost_estimate(match_dist, len) as f32;
+                                trial_total_bits = (block_size_to_optimize_in_bytes - len) as f32
+                                    * LITERAL_BITS
+                                    + trial_match_bits;
+
+                                let hash_check = hash[hs as usize & (HASH_SIZE - 1)];
+                                if hash_check & 0xFF == block_index & 0xFF
+                                    && hash_check >> 8 == hs >> 8
+                                {
+                                    continue;
+                                }
+                            }
+
+                            hash[hs as usize & (HASH_SIZE - 1)] =
+                                (hs & 0xFFFF_FF00) | (block_index & 0xFF);
+
+                            let trial_total_bits_times_lambda = trial_total_bits * params.lambda;
+                            let mut trial_block = orig_block;
+                            trial_block[dst_ofs as usize..(dst_ofs + len) as usize]
+                                .copy_from_slice(
+                                    &blocks[prev_at + src_ofs as usize
+                                        ..prev_at + (src_ofs + len) as usize],
+                                );
+
+                            if !unpack_block(
+                                &trial_block[..size],
+                                &mut decoded_trial_block[..block_pixel_count],
+                                block_index,
+                            ) {
+                                continue;
+                            }
+
+                            let trial_mse = compute_hdr_block_mse(
+                                mapped_pixels,
+                                &decoded_trial_block[..block_pixel_count],
+                                &params.color_weights,
+                                mse_scale,
+                                inv_weight_sum,
+                            );
+
+                            if trial_mse < thresh_ms_err {
+                                let t = trial_mse * smooth_block_mse_scale
+                                    + trial_total_bits_times_lambda;
+                                if t < best_t {
+                                    best_t = t;
+                                    best_block = trial_block;
+                                    best_match_len = len;
+                                    best_match_src_window_ofs = src_match_window_ofs;
+                                    best_match_dst_window_ofs = dst_match_window_ofs;
+                                    best_match_dst_block_ofs = dst_ofs;
+                                    best_match_bits = trial_match_bits;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let match_dist = block_index
+                        .wrapping_sub(prev_block_index as u32)
+                        .wrapping_mul(total_block_stride_in_bytes);
+
+                    let trial_match_bits = compute_match_cost_estimate(match_dist, len) as f32;
+                    let trial_total_bits = (block_size_to_optimize_in_bytes - len) as f32
+                        * LITERAL_BITS
+                        + trial_match_bits;
+                    let trial_total_bits_times_lambda = trial_total_bits * params.lambda;
+
+                    for ofs in 0..=(block_size_to_optimize_in_bytes - len) {
+                        let dst_match_window_ofs = block_index
+                            .wrapping_mul(total_block_stride_in_bytes)
+                            .wrapping_add(ofs);
+                        let src_match_window_ofs = (prev_block_index as u32)
+                            .wrapping_mul(total_block_stride_in_bytes)
+                            .wrapping_add(ofs);
+
+                        let mut trial_match_bits_to_use = trial_match_bits;
+                        let mut trial_total_bits_times_lambda_to_use =
+                            trial_total_bits_times_lambda;
+
+                        let hs = hash_hsieh(
+                            &blocks[prev_at + ofs as usize..prev_at + (ofs + len) as usize],
+                            ofs,
+                        );
+
+                        if src_match_window_ofs as i32 == prev_match_window_ofs_to_favor_cont
+                            && ofs == 0
+                        {
+                            let continue_match_trial_bits =
+                                (block_size_to_optimize_in_bytes - len) as f32 * LITERAL_BITS
+                                    + MATCH_CONTINUE_BITS;
+                            trial_match_bits_to_use = MATCH_CONTINUE_BITS;
+                            trial_total_bits_times_lambda_to_use =
+                                continue_match_trial_bits * params.lambda;
+                        } else {
+                            let hash_check = hash[hs as usize & (HASH_SIZE - 1)];
+                            if hash_check & 0xFF == block_index & 0xFF && hash_check >> 8 == hs >> 8
+                            {
+                                continue;
+                            }
+                        }
+
+                        hash[hs as usize & (HASH_SIZE - 1)] =
+                            (hs & 0xFFFF_FF00) | (block_index & 0xFF);
+
+                        let mut trial_block = orig_block;
+                        trial_block[ofs as usize..(ofs + len) as usize].copy_from_slice(
+                            &blocks[prev_at + ofs as usize..prev_at + (ofs + len) as usize],
+                        );
+
+                        if !unpack_block(
+                            &trial_block[..size],
+                            &mut decoded_trial_block[..block_pixel_count],
+                            block_index,
+                        ) {
+                            continue;
+                        }
+
+                        let trial_mse = compute_hdr_block_mse(
+                            mapped_pixels,
+                            &decoded_trial_block[..block_pixel_count],
+                            &params.color_weights,
+                            mse_scale,
+                            inv_weight_sum,
+                        );
+
+                        if trial_mse < thresh_ms_err {
+                            let t = trial_mse * smooth_block_mse_scale
+                                + trial_total_bits_times_lambda_to_use;
+                            if t < best_t {
+                                best_t = t;
+                                best_block = trial_block;
+                                best_match_len = len;
+                                best_match_src_window_ofs = src_match_window_ofs;
+                                best_match_dst_window_ofs = dst_match_window_ofs;
+                                best_match_dst_block_ofs = ofs;
+                                best_match_bits = trial_match_bits_to_use;
+                            }
+                        }
+                    }
+                }
+
+                len -= 1;
+            }
+
+            prev_block_index -= 1;
+        }
+
+        if best_t < cur_t {
+            let (
+                mut best_second_match_len,
+                mut best_second_match_src_window_ofs,
+                mut best_second_match_dst_window_ofs,
+                mut best_second_match_dst_block_ofs,
+            ) = (0u32, 0u32, 0u32, 0u32);
+
+            if params.try_two_matches && best_match_len <= block_size_to_optimize_in_bytes - 3 {
+                let mut matched_flags = [0u8; MAX_BLOCK_SIZE_IN_BYTES];
+                matched_flags[best_match_dst_block_ofs as usize
+                    ..(best_match_dst_block_ofs + best_match_len) as usize]
+                    .fill(1);
+
+                let orig_best_block = best_block;
+                let mut prev_block_index = last_block_to_check;
+                while prev_block_index >= first_block_to_check {
+                    let prev_at = prev_block_index as usize * stride;
+                    let match_dist = block_index
+                        .wrapping_sub(prev_block_index as u32)
+                        .wrapping_mul(total_block_stride_in_bytes);
+
+                    for len in 3..=(block_size_to_optimize_in_bytes - best_match_len) {
+                        let trial_total_bits =
+                            (block_size_to_optimize_in_bytes - len - best_match_len) as f32
+                                * LITERAL_BITS
+                                + compute_match_cost_estimate(match_dist, len) as f32
+                                + best_match_bits;
+                        let trial_total_bits_times_lambda = trial_total_bits * params.lambda;
+
+                        for ofs in 0..=(block_size_to_optimize_in_bytes - len) {
+                            if matched_flags[ofs as usize..(ofs + len) as usize]
+                                .iter()
+                                .any(|&flag| flag != 0)
+                            {
+                                continue;
+                            }
+
+                            let dst_match_window_ofs = block_index
+                                .wrapping_mul(total_block_stride_in_bytes)
+                                .wrapping_add(ofs);
+                            let src_match_window_ofs = (prev_block_index as u32)
+                                .wrapping_mul(total_block_stride_in_bytes)
+                                .wrapping_add(ofs);
+
+                            let mut trial_block = orig_best_block;
+                            trial_block[ofs as usize..(ofs + len) as usize].copy_from_slice(
+                                &blocks[prev_at + ofs as usize..prev_at + (ofs + len) as usize],
+                            );
+
+                            if !unpack_block(
+                                &trial_block[..size],
+                                &mut decoded_trial_block[..block_pixel_count],
+                                block_index,
+                            ) {
+                                continue;
+                            }
+
+                            let trial_mse = compute_hdr_block_mse(
+                                mapped_pixels,
+                                &decoded_trial_block[..block_pixel_count],
+                                &params.color_weights,
+                                mse_scale,
+                                inv_weight_sum,
+                            );
+
+                            if trial_mse < thresh_ms_err {
+                                let t = trial_mse * smooth_block_mse_scale
+                                    + trial_total_bits_times_lambda;
+                                if t < best_t {
+                                    best_t = t;
+                                    best_block = trial_block;
+                                    best_second_match_len = len;
+                                    best_second_match_src_window_ofs = src_match_window_ofs;
+                                    best_second_match_dst_window_ofs = dst_match_window_ofs;
+                                    best_second_match_dst_block_ofs = ofs;
+                                }
+                            }
+                        }
+                    }
+
+                    prev_block_index -= 1;
+                }
+            }
+
+            blocks[orig_at..orig_at + size].copy_from_slice(&best_block[..size]);
+            *total_modified += 1;
+
+            if best_second_match_len == 0
+                || best_match_dst_window_ofs > best_second_match_dst_window_ofs
+            {
+                if block_size_to_optimize_in_bytes == total_block_stride_in_bytes {
+                    if best_match_dst_block_ofs + best_match_len == total_block_stride_in_bytes {
+                        prev_match_window_ofs_to_favor_cont =
+                            best_match_src_window_ofs.wrapping_add(best_match_len) as i32;
+                    } else {
+                        prev_match_window_ofs_to_favor_cont = -1;
+                    }
+                }
+            } else if block_size_to_optimize_in_bytes == total_block_stride_in_bytes {
+                if best_second_match_dst_block_ofs + best_second_match_len
+                    == total_block_stride_in_bytes
+                {
+                    prev_match_window_ofs_to_favor_cont =
+                        best_second_match_src_window_ofs.wrapping_add(best_second_match_len) as i32;
+                } else {
+                    prev_match_window_ofs_to_favor_cont = -1;
+                }
+            }
+
+            len_hist[best_match_len as usize] += 1;
+            if best_second_match_len != 0 {
+                second_len_hist[best_second_match_len as usize] += 1;
+                total_second_matches += 1;
+            }
+        } else {
+            prev_match_window_ofs_to_favor_cont = -1;
+        }
+    }
+
+    #[cfg(feature = "std")]
+    if params.debug_output {
+        let smooth_pct = if num_blocks != 0 {
+            total_smooth_blocks as f32 * 100.0 / num_blocks as f32
+        } else {
+            0.0
+        };
+        println!("Total smooth blocks: {smooth_pct:3.2}%");
+        println!("Match length histogram:");
+        for i in MIN_MATCH_LEN..=block_size_to_optimize_in_bytes {
+            print!(
+                "{}{}",
+                len_hist[i as usize],
+                if i < block_size_to_optimize_in_bytes {
+                    ','
+                } else {
+                    '\n'
+                }
+            );
+        }
+        let second_pct = if num_blocks != 0 {
+            total_second_matches as f32 * 100.0 / num_blocks as f32
+        } else {
+            0.0
+        };
+        println!("Total second matches: {total_second_matches} {second_pct:3.2}%");
+        println!("Second match length histogram:");
+        for i in MIN_MATCH_LEN..=block_size_to_optimize_in_bytes {
+            print!(
+                "{}{}",
+                second_len_hist[i as usize],
+                if i < block_size_to_optimize_in_bytes {
+                    ','
+                } else {
+                    '\n'
+                }
+            );
+        }
+    }
+    #[cfg(not(feature = "std"))]
+    let _ = (
+        &len_hist,
+        &second_len_hist,
+        total_second_matches,
+        total_smooth_blocks,
+    );
 
     true
 }
