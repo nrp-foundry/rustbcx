@@ -31,7 +31,8 @@ pub const MAX_PARTITIONS: u32 = 64;
 /// The highest uber level.
 pub const MAX_UBER_LEVEL: u32 = 4;
 
-/// Why [`Bc7Enc::compress_block`] could not pack a block with the settings it was given.
+/// Why [`Bc7Enc::compress_block`] or [`Bc7Enc::compress_blocks`] could not pack with the
+/// settings or slice lengths it was given.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CompressBlockError {
@@ -41,19 +42,33 @@ pub enum CompressBlockError {
     /// None of the modes allowed could pack the block: mode 1 is the only one and
     /// `max_partitions` is 0, or the error weights are out of range.
     NoModeFits,
-    /// `force_selectors` is set and a selector is 16 or more.
+    /// `force_selectors` is set and a selector does not fit any allowed mode for the block
+    /// (16 or more, 8 or more without mode 6, or 4 or more in modes 5 and 7 only).
     SelectorOutOfRange,
+    /// In [`Bc7Enc::compress_blocks`], the block and pixel slices do not have the same length.
+    LengthMismatch(crate::LengthMismatch),
+}
+
+impl From<crate::LengthMismatch> for CompressBlockError {
+    fn from(err: crate::LengthMismatch) -> Self {
+        CompressBlockError::LengthMismatch(err)
+    }
 }
 
 impl fmt::Display for CompressBlockError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
+        match self {
             CompressBlockError::NoModeAllowed => {
-                "the mode mask has none of the modes the block needs"
+                f.write_str("the mode mask has none of the modes the block needs")
             }
-            CompressBlockError::NoModeFits => "none of the modes allowed could pack the block",
-            CompressBlockError::SelectorOutOfRange => "a forced selector is 16 or more",
-        })
+            CompressBlockError::NoModeFits => {
+                f.write_str("none of the modes allowed could pack the block")
+            }
+            CompressBlockError::SelectorOutOfRange => {
+                f.write_str("a forced selector does not fit any allowed mode")
+            }
+            CompressBlockError::LengthMismatch(err) => err.fmt(f),
+        }
     }
 }
 
@@ -438,9 +453,7 @@ struct EndpointErr {
 const MODE_1_OPTIMAL_INDEX: u32 = 2;
 const MODE_7_OPTIMAL_INDEX: u32 = 1;
 
-/// The BC7 encoder with the tables it makes at start-up.
-#[derive(Clone)]
-pub struct Bc7Enc {
+struct Bc7EncTables {
     /// By component value and p-bit.
     mode_1_optimal_endpoints: [[EndpointErr; 2]; 256],
     /// By component value, the high endpoint's p-bit and the low endpoint's p-bit.
@@ -449,6 +462,12 @@ pub struct Bc7Enc {
     mode5_rgba_midpoints: [f32; 128],
     mode7_rgba_midpoints: [[f32; 2]; 32],
     mode6_reduced_quant: [[u8; 2]; 2048],
+}
+
+/// The BC7 encoder with the tables it makes at start-up.
+#[derive(Clone, Copy)]
+pub struct Bc7Enc {
+    tables: &'static Bc7EncTables,
 }
 
 impl fmt::Debug for Bc7Enc {
@@ -829,7 +848,7 @@ fn evaluate_solution(
 
     if comp_params.force_selectors {
         for (i, pixel) in pixels.iter().enumerate() {
-            let best_sel = comp_params.selectors[i] as usize;
+            let best_sel = (comp_params.selectors[i] as usize) & (n - 1);
 
             let best_err = if params.has_alpha {
                 compute_color_distance_rgba(
@@ -1019,17 +1038,20 @@ fn fix_degenerate_endpoints(
 impl Bc7Enc {
     /// The encoder with the lookup tables used for optimal single color compression in mode
     /// 1/7 and the rest: `bc7enc_compress_block_init`. The tables are made the first time and
-    /// copied from then on.
+    /// shared from then on.
+    #[must_use]
     pub fn new() -> Self {
-        static TABLES: std::sync::OnceLock<Bc7Enc> = std::sync::OnceLock::new();
-        TABLES.get_or_init(Bc7Enc::make_tables).clone()
+        static TABLES: std::sync::OnceLock<Bc7EncTables> = std::sync::OnceLock::new();
+        Bc7Enc {
+            tables: TABLES.get_or_init(Bc7Enc::make_tables),
+        }
     }
 
     /// Makes the tables.
     // (One pass, step for step as the original's, its state shared throughout.)
     #[allow(clippy::too_many_lines)]
-    fn make_tables() -> Self {
-        let mut tables = Bc7Enc {
+    fn make_tables() -> Bc7EncTables {
+        let mut tables = Bc7EncTables {
             mode_1_optimal_endpoints: [[EndpointErr::default(); 2]; 256],
             mode_7_optimal_endpoints: [[[EndpointErr::default(); 2]; 2]; 256],
             mode1_rgba_midpoints: [[0.0; 2]; 64],
@@ -1187,7 +1209,7 @@ impl Bc7Enc {
         g: u32,
         b: u32,
     ) -> OneColor {
-        let table = &self.mode_1_optimal_endpoints;
+        let table = &self.tables.mode_1_optimal_endpoints;
         let (r, g, b) = (r as usize, g as usize, b as usize);
 
         let mut best_err = u32::MAX;
@@ -1258,7 +1280,7 @@ impl Bc7Enc {
         b: u32,
         a: u32,
     ) -> OneColor {
-        let table = &self.mode_7_optimal_endpoints;
+        let table = &self.tables.mode_7_optimal_endpoints;
         let (r, g, b, a) = (r as usize, g as usize, b as usize, a as usize);
 
         let mut best_err = u32::MAX;
@@ -1361,14 +1383,14 @@ impl Bc7Enc {
                 if params.comp_bits == 7 && comp_params.quant_mode6_endpoints {
                     best_pbits[0] = 0;
                     for c in 0..4 {
-                        best_min_color[c] =
-                            self.mode6_reduced_quant[f2i((xl[c] * 2047.0) + 0.5) as usize][0];
+                        best_min_color[c] = self.tables.mode6_reduced_quant
+                            [f2i((xl[c] * 2047.0) + 0.5) as usize][0];
                     }
 
                     best_pbits[1] = 1;
                     for c in 0..4 {
-                        best_max_color[c] =
-                            self.mode6_reduced_quant[f2i((xh[c] * 2047.0) + 0.5) as usize][1];
+                        best_max_color[c] = self.tables.mode6_reduced_quant
+                            [f2i((xh[c] * 2047.0) + 0.5) as usize][1];
                     }
                 } else {
                     let mut best_err0 = 1e+9f32;
@@ -1389,13 +1411,15 @@ impl Bc7Enc {
                             for c in 0..4 {
                                 let mut vl = f2i(xl[c] * 31.0);
                                 vl += i32::from(
-                                    xl[c] > self.mode7_rgba_midpoints[vl as usize][p as usize],
+                                    xl[c]
+                                        > self.tables.mode7_rgba_midpoints[vl as usize][p as usize],
                                 );
                                 x_min_color[c] = clampi(vl * 2 + p, p, 63 - 1 + p) as u8;
 
                                 let mut vh = f2i(xh[c] * 31.0);
                                 vh += i32::from(
-                                    xh[c] > self.mode7_rgba_midpoints[vh as usize][p as usize],
+                                    xh[c]
+                                        > self.tables.mode7_rgba_midpoints[vh as usize][p as usize],
                                 );
                                 x_max_color[c] = clampi(vh * 2 + p, p, 63 - 1 + p) as u8;
                             }
@@ -1462,11 +1486,15 @@ impl Bc7Enc {
                 let mut x_max_color = [0u8; 4];
                 for c in 0..4 {
                     let mut vl = f2i(xl[c] * 63.0);
-                    vl += i32::from(xl[c] > self.mode1_rgba_midpoints[vl as usize][p as usize]);
+                    vl += i32::from(
+                        xl[c] > self.tables.mode1_rgba_midpoints[vl as usize][p as usize],
+                    );
                     x_min_color[c] = clampi(vl * 2 + p, p, 127 - 1 + p) as u8;
 
                     let mut vh = f2i(xh[c] * 63.0);
-                    vh += i32::from(xh[c] > self.mode1_rgba_midpoints[vh as usize][p as usize]);
+                    vh += i32::from(
+                        xh[c] > self.tables.mode1_rgba_midpoints[vh as usize][p as usize],
+                    );
                     x_max_color[c] = clampi(vh * 2 + p, p, 127 - 1 + p) as u8;
                 }
 
@@ -1488,13 +1516,13 @@ impl Bc7Enc {
                         for c in 0..4 {
                             let mut vl = f2i(xl[c] * 63.0);
                             vl += i32::from(
-                                xl[c] > self.mode1_rgba_midpoints[vl as usize][p as usize],
+                                xl[c] > self.tables.mode1_rgba_midpoints[vl as usize][p as usize],
                             );
                             x_min_color[c] = clampi(vl * 2 + p, p, 127 - 1 + p) as u8;
 
                             let mut vh = f2i(xh[c] * 63.0);
                             vh += i32::from(
-                                xh[c] > self.mode1_rgba_midpoints[vh as usize][p as usize],
+                                xh[c] > self.tables.mode1_rgba_midpoints[vh as usize][p as usize],
                             );
                             x_max_color[c] = clampi(vh * 2 + p, p, 127 - 1 + p) as u8;
                         }
@@ -1573,11 +1601,11 @@ impl Bc7Enc {
             if params.comp_bits == 7 {
                 for c in 0..4 {
                     let mut vl = f2i(xl[c] * 127.0);
-                    vl += i32::from(xl[c] > self.mode5_rgba_midpoints[vl as usize]);
+                    vl += i32::from(xl[c] > self.tables.mode5_rgba_midpoints[vl as usize]);
                     trial_min_color[c] = clampi(vl, 0, 127) as u8;
 
                     let mut vh = f2i(xh[c] * 127.0);
-                    vh += i32::from(xh[c] > self.mode5_rgba_midpoints[vh as usize]);
+                    vh += i32::from(xh[c] > self.tables.mode5_rgba_midpoints[vh as usize]);
                     trial_max_color[c] = clampi(vh, 0, 127) as u8;
                 }
             } else {
@@ -1865,7 +1893,8 @@ impl Bc7Enc {
             }
         }
 
-        if comp_params.uber_level > 0 {
+        let uber_level = comp_params.uber_level.min(MAX_UBER_LEVEL);
+        if uber_level > 0 {
             // In uber level 1, try varying the selectors a little, somewhat like
             // cluster fit would. First try incrementing the minimum selectors,
             // then try decrementing the selectrors, then try both.
@@ -1927,10 +1956,9 @@ impl Bc7Enc {
             // In uber levels 2+, try taking more advantage of endpoint
             // extrapolation by scaling the selectors in one direction or another.
             let uber_err_thresh = (num_pixels as u32 * 56) >> 4;
-            if comp_params.uber_level >= 2 && results.best_overall_err > u64::from(uber_err_thresh)
-            {
-                let q = if comp_params.uber_level >= 4 {
-                    (comp_params.uber_level - 2) as i32
+            if uber_level >= 2 && results.best_overall_err > u64::from(uber_err_thresh) {
+                let q = if uber_level >= 4 {
+                    (uber_level - 2) as i32
                 } else {
                     1
                 };
@@ -2566,20 +2594,35 @@ pub struct OptimizationResults {
 
 /// Writes a block of any mode from its endpoints and selectors: `encode_bc7_block`.
 ///
-/// Every value must fit the bits its mode gives it.
+/// Out-of-range fields are sanitized cleanly (`mode >= 8` writes an all-zero reserved block,
+/// and partitions, rotations, index selectors, endpoints, p-bits, and selectors are masked to
+/// the mode's bit widths).
 // (One pass, step for step as the original's, its state shared throughout.)
 #[allow(clippy::too_many_lines)]
 pub fn encode_bc7_block(block: &mut [u8; 16], results: &OptimizationResults) {
-    debug_assert!(results.index_selector <= 1);
-    debug_assert!(results.rotation <= 3);
-
     let best_mode = results.mode;
+    if best_mode >= 8 {
+        *block = [0; BLOCK_SIZE];
+        return;
+    }
+
+    let index_selector = if best_mode == 4 {
+        results.index_selector & 1
+    } else {
+        0
+    };
+    let rotation = if best_mode == 4 || best_mode == 5 {
+        results.rotation & 3
+    } else {
+        0
+    };
 
     let total_subsets = u32::from(NUM_SUBSETS[best_mode as usize]);
 
     let total_partitions = 1u32 << PARTITION_BITS[best_mode as usize];
+    let partition_idx = results.partition & (total_partitions - 1);
 
-    let partition_at = results.partition as usize * 16;
+    let partition_at = partition_idx as usize * 16;
     let partition: &[u8] = if total_subsets == 1 {
         &PARTITION1
     } else if total_subsets == 2 {
@@ -2588,14 +2631,22 @@ pub fn encode_bc7_block(block: &mut [u8; 16], results: &OptimizationResults) {
         &PARTITION3[partition_at..partition_at + 16]
     };
 
-    let mut color_selectors = results.selectors;
+    let color_index_bits = get_bc7_color_index_size(best_mode, index_selector);
+    let num_color_indices = 1u32 << color_index_bits;
+    let color_sel_mask = (num_color_indices - 1) as u8;
+    let mut color_selectors = results.selectors.map(|s| s & color_sel_mask);
 
     let mut alpha_selectors = results.alpha_selectors;
+    if get_bc7_mode_has_seperate_alpha_selectors(best_mode) {
+        let alpha_index_bits = get_bc7_alpha_index_size(best_mode, index_selector);
+        let alpha_sel_mask = ((1u32 << alpha_index_bits) - 1) as u8;
+        alpha_selectors = alpha_selectors.map(|s| s & alpha_sel_mask);
+    }
 
     let mut low = results.low;
     let mut high = results.high;
 
-    let mut pbits = results.pbits;
+    let mut pbits = results.pbits.map(|pair| [pair[0] & 1, pair[1] & 1]);
 
     let mut anchor = [-1i32; 3];
 
@@ -2603,18 +2654,15 @@ pub fn encode_bc7_block(block: &mut [u8; 16], results: &OptimizationResults) {
         let mut anchor_index = 0usize;
         if k != 0 {
             if total_subsets == 3 && k == 1 {
-                anchor_index = ANCHOR_INDEX_THIRD_SUBSET_1[results.partition as usize] as usize;
+                anchor_index = ANCHOR_INDEX_THIRD_SUBSET_1[partition_idx as usize] as usize;
             } else if total_subsets == 3 && k == 2 {
-                anchor_index = ANCHOR_INDEX_THIRD_SUBSET_2[results.partition as usize] as usize;
+                anchor_index = ANCHOR_INDEX_THIRD_SUBSET_2[partition_idx as usize] as usize;
             } else {
-                anchor_index = ANCHOR_INDEX_SECOND_SUBSET[results.partition as usize] as usize;
+                anchor_index = ANCHOR_INDEX_SECOND_SUBSET[partition_idx as usize] as usize;
             }
         }
 
         anchor[k] = anchor_index as i32;
-
-        let color_index_bits = get_bc7_color_index_size(best_mode, results.index_selector);
-        let num_color_indices = 1u32 << color_index_bits;
 
         if (u32::from(color_selectors[anchor_index]) & (num_color_indices >> 1)) != 0 {
             for i in 0..16 {
@@ -2638,7 +2686,7 @@ pub fn encode_bc7_block(block: &mut [u8; 16], results: &OptimizationResults) {
         }
 
         if get_bc7_mode_has_seperate_alpha_selectors(best_mode) {
-            let alpha_index_bits = get_bc7_alpha_index_size(best_mode, results.index_selector);
+            let alpha_index_bits = get_bc7_alpha_index_size(best_mode, index_selector);
             let num_alpha_indices = 1u32 << alpha_index_bits;
 
             if (u32::from(alpha_selectors[anchor_index]) & (num_alpha_indices >> 1)) != 0 {
@@ -2662,17 +2710,17 @@ pub fn encode_bc7_block(block: &mut [u8; 16], results: &OptimizationResults) {
     set_block_bits(block, 1 << best_mode, best_mode + 1, &mut cur_bit_ofs);
 
     if best_mode == 4 || best_mode == 5 {
-        set_block_bits(block, results.rotation, 2, &mut cur_bit_ofs);
+        set_block_bits(block, rotation, 2, &mut cur_bit_ofs);
     }
 
     if best_mode == 4 {
-        set_block_bits(block, results.index_selector, 1, &mut cur_bit_ofs);
+        set_block_bits(block, index_selector, 1, &mut cur_bit_ofs);
     }
 
     if total_partitions > 1 {
         set_block_bits(
             block,
-            results.partition,
+            partition_idx,
             if total_partitions == 64 { 6 } else { 4 },
             &mut cur_bit_ofs,
         );
@@ -2686,8 +2734,19 @@ pub fn encode_bc7_block(block: &mut [u8; 16], results: &OptimizationResults) {
             } else {
                 COLOR_PRECISION_TABLE[best_mode as usize]
             });
-            set_block_bits(block, u32::from(low[subset][comp]), bits, &mut cur_bit_ofs);
-            set_block_bits(block, u32::from(high[subset][comp]), bits, &mut cur_bit_ofs);
+            let comp_mask = (1u32 << bits) - 1;
+            set_block_bits(
+                block,
+                u32::from(low[subset][comp]) & comp_mask,
+                bits,
+                &mut cur_bit_ofs,
+            );
+            set_block_bits(
+                block,
+                u32::from(high[subset][comp]) & comp_mask,
+                bits,
+                &mut cur_bit_ofs,
+            );
         }
     }
 
@@ -2704,10 +2763,10 @@ pub fn encode_bc7_block(block: &mut [u8; 16], results: &OptimizationResults) {
         for x in 0..4 {
             let idx = x + y * 4;
 
-            let mut n = if results.index_selector != 0 {
-                get_bc7_alpha_index_size(best_mode, results.index_selector)
+            let mut n = if index_selector != 0 {
+                get_bc7_alpha_index_size(best_mode, index_selector)
             } else {
-                get_bc7_color_index_size(best_mode, results.index_selector)
+                get_bc7_color_index_size(best_mode, index_selector)
             };
 
             if idx == anchor[0] || idx == anchor[1] || idx == anchor[2] {
@@ -2716,7 +2775,7 @@ pub fn encode_bc7_block(block: &mut [u8; 16], results: &OptimizationResults) {
 
             set_block_bits(
                 block,
-                u32::from(if results.index_selector != 0 {
+                u32::from(if index_selector != 0 {
                     alpha_selectors[idx as usize]
                 } else {
                     color_selectors[idx as usize]
@@ -2732,10 +2791,10 @@ pub fn encode_bc7_block(block: &mut [u8; 16], results: &OptimizationResults) {
             for x in 0..4 {
                 let idx = x + y * 4;
 
-                let mut n = if results.index_selector != 0 {
-                    get_bc7_color_index_size(best_mode, results.index_selector)
+                let mut n = if index_selector != 0 {
+                    get_bc7_color_index_size(best_mode, index_selector)
                 } else {
-                    get_bc7_alpha_index_size(best_mode, results.index_selector)
+                    get_bc7_alpha_index_size(best_mode, index_selector)
                 };
 
                 if idx == anchor[0] || idx == anchor[1] || idx == anchor[2] {
@@ -2744,7 +2803,7 @@ pub fn encode_bc7_block(block: &mut [u8; 16], results: &OptimizationResults) {
 
                 set_block_bits(
                     block,
-                    u32::from(if results.index_selector != 0 {
+                    u32::from(if index_selector != 0 {
                         color_selectors[idx as usize]
                     } else {
                         alpha_selectors[idx as usize]
@@ -2895,8 +2954,18 @@ impl Bc7Enc {
         comp_params: &CompressBlockParams,
         params: &mut ColorCellCompressorParams,
     ) -> Result<(), CompressBlockError> {
-        if comp_params.mode_mask & (1 << 5 | 1 << 6 | 1 << 7) == 0 {
+        let mut mode_mask = comp_params.mode_mask & (1 << 5 | 1 << 6 | 1 << 7);
+        if mode_mask == 0 {
             return Err(CompressBlockError::NoModeAllowed);
+        }
+        if comp_params.force_selectors {
+            let max_sel = comp_params.selectors.iter().copied().max().unwrap_or(0);
+            if max_sel >= 4 {
+                mode_mask &= !(1 << 5 | 1 << 7);
+            }
+            if mode_mask == 0 {
+                return Err(CompressBlockError::SelectorOutOfRange);
+            }
         }
 
         params.selector_weights = &WEIGHTS4;
@@ -2918,7 +2987,7 @@ impl Bc7Enc {
         let mut best_err = u64::MAX;
         let mut best_mode = 0u32;
 
-        if (comp_params.mode_mask & (1 << 6)) != 0 {
+        if (mode_mask & (1 << 6)) != 0 {
             best_err = weighted_error(
                 self.color_cell_compression(6, params, pixels, &mut results6, comp_params),
                 comp_params.mode6_error_weight,
@@ -2927,7 +2996,7 @@ impl Bc7Enc {
             best_mode = 6;
         }
 
-        if best_err > 0 && (comp_params.mode_mask & (1 << 5)) != 0 {
+        if best_err > 0 && (mode_mask & (1 << 5)) != 0 {
             let (mut lo_a, mut hi_a) = (255u32, 0u32);
             for pixel in pixels {
                 let a = u32::from(pixel[3]);
@@ -2952,7 +3021,7 @@ impl Bc7Enc {
             }
         }
 
-        if best_err > 0 && (comp_params.mode_mask & (1 << 7)) != 0 {
+        if best_err > 0 && (mode_mask & (1 << 7)) != 0 {
             let trial_partition = estimate_partition(pixels, comp_params, &params.weights, 7);
 
             params.selector_weights = &WEIGHTS2;
@@ -3036,8 +3105,18 @@ impl Bc7Enc {
         comp_params: &CompressBlockParams,
         params: &mut ColorCellCompressorParams,
     ) -> Result<(), CompressBlockError> {
-        if comp_params.mode_mask & (1 << 1 | 1 << 6) == 0 {
+        let mut mode_mask = comp_params.mode_mask & (1 << 1 | 1 << 6);
+        if mode_mask == 0 {
             return Err(CompressBlockError::NoModeAllowed);
+        }
+        if comp_params.force_selectors {
+            let max_sel = comp_params.selectors.iter().copied().max().unwrap_or(0);
+            if max_sel >= 8 {
+                mode_mask &= !(1 << 1);
+            }
+            if mode_mask == 0 {
+                return Err(CompressBlockError::SelectorOutOfRange);
+            }
         }
 
         let mut opt_results = OptimizationResults::default();
@@ -3054,7 +3133,7 @@ impl Bc7Enc {
         opt_results.rotation = 0;
 
         // Mode 6
-        if (comp_params.mode_mask & (1 << 6)) != 0 {
+        if (mode_mask & (1 << 6)) != 0 {
             params.selector_weights = &WEIGHTS4;
             params.selector_weightsx = &WEIGHTS4X;
             params.num_selector_weights = 16;
@@ -3080,8 +3159,7 @@ impl Bc7Enc {
         }
 
         // Mode 1
-        if best_err > 0 && comp_params.max_partitions > 0 && (comp_params.mode_mask & (1 << 1)) != 0
-        {
+        if best_err > 0 && comp_params.max_partitions > 0 && (mode_mask & (1 << 1)) != 0 {
             let trial_partition = estimate_partition(pixels, comp_params, &params.weights, 1);
 
             params.selector_weights = &WEIGHTS3;
@@ -3159,7 +3237,7 @@ impl Bc7Enc {
         if comp_params.force_selectors && comp_params.selectors.iter().any(|&s| s >= 16) {
             return Err(CompressBlockError::SelectorOutOfRange);
         }
-        debug_assert!(self.mode_1_optimal_endpoints[255][0].hi != 0);
+        debug_assert!(self.tables.mode_1_optimal_endpoints[255][0].hi != 0);
 
         let mut params = ColorCellCompressorParams {
             num_selector_weights: 0,
@@ -3191,6 +3269,79 @@ impl Bc7Enc {
         }
         self.handle_opaque_block(block, pixels, comp_params, &mut params)?;
         Ok(false)
+    }
+
+    /// Packs many blocks of 16 RGBA pixels across all the machine's threads. Returns `Ok(true)`
+    /// if any block had alpha below 255 (or `force_alpha` was set), otherwise `Ok(false)`.
+    /// [`Bc7Enc::compress_blocks_on`] takes the number of threads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompressBlockError::LengthMismatch`] if `blocks.len() != pixels.len()`, or any
+    /// [`CompressBlockError`] returned by [`Bc7Enc::compress_block`].
+    pub fn compress_blocks(
+        &self,
+        blocks: &mut [[u8; 16]],
+        pixels: &[[ColorRgba; 16]],
+        comp_params: &CompressBlockParams,
+    ) -> Result<bool, CompressBlockError> {
+        self.compress_blocks_on(0, blocks, pixels, comp_params)
+    }
+
+    /// [`Bc7Enc::compress_blocks`] on a number of threads: 0 for all the machine has, 1 to stay
+    /// on the calling thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompressBlockError::LengthMismatch`] if `blocks.len() != pixels.len()`, or any
+    /// [`CompressBlockError`] returned by [`Bc7Enc::compress_block`].
+    pub fn compress_blocks_on(
+        &self,
+        threads: u32,
+        blocks: &mut [[u8; 16]],
+        pixels: &[[ColorRgba; 16]],
+        comp_params: &CompressBlockParams,
+    ) -> Result<bool, CompressBlockError> {
+        crate::LengthMismatch::check(blocks.len(), pixels.len())?;
+        if comp_params.force_selectors && comp_params.selectors.iter().any(|&s| s >= 16) {
+            return Err(CompressBlockError::SelectorOutOfRange);
+        }
+        let any_alpha = std::sync::atomic::AtomicBool::new(false);
+        let error: std::sync::Mutex<Option<CompressBlockError>> = std::sync::Mutex::new(None);
+        crate::parallel::for_each_run(blocks, pixels, threads, |blocks, pixels| {
+            let mut local_alpha = false;
+            for (block, pixel_block) in blocks.iter_mut().zip(pixels) {
+                if error
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_some()
+                {
+                    return;
+                }
+                match self.compress_block(block, pixel_block, comp_params) {
+                    Ok(alpha) => local_alpha |= alpha,
+                    Err(err) => {
+                        let mut slot = error
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if slot.is_none() {
+                            *slot = Some(err);
+                        }
+                        return;
+                    }
+                }
+            }
+            if local_alpha {
+                any_alpha.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        if let Some(err) = error
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            return Err(err);
+        }
+        Ok(any_alpha.into_inner())
     }
 }
 
@@ -3520,5 +3671,138 @@ mod tests {
         }
         assert_eq!(modes, [0, 1092, 0, 0, 0, 232, 2461, 215]);
         assert_eq!(hash, 0xa3fb_7d83_82da_5372);
+    }
+
+    #[test]
+    fn forced_selectors_in_4_to_15_validate_against_allowed_modes() {
+        let encoder = Bc7Enc::new();
+        let alpha_pixels = ramp([200, 120, 40], |i| (i * 15) as u8);
+        let opaque_pixels = ramp([200, 120, 40], |_| 255);
+        let mut block = [0xAAu8; 16];
+
+        // With default mode_mask (u32::MAX), selectors up to 15 automatically use Mode 6 without
+        // panicking in Mode 1/5/7.
+        let mut params = CompressBlockParams::new();
+        params.force_selectors = true;
+        params.uber_level = 4;
+        params.selectors = std::array::from_fn(|i| i as u8);
+        assert!(
+            encoder
+                .compress_block(&mut block, &alpha_pixels, &params)
+                .unwrap()
+        );
+        assert_eq!(mode_of(&block), 6);
+        assert!(
+            !encoder
+                .compress_block(&mut block, &opaque_pixels, &params)
+                .unwrap()
+        );
+        assert_eq!(mode_of(&block), 6);
+
+        // Mode 5 or 7 alone cannot fit selectors >= 4; Mode 1 alone cannot fit selectors >= 8.
+        let untouched = [0x55u8; 16];
+        for mask in [1u32 << 5, 1 << 7, (1 << 5) | (1 << 7)] {
+            let mut p = params;
+            p.mode_mask = mask;
+            p.selectors = [4; 16];
+            let mut dst = untouched;
+            assert_eq!(
+                encoder.compress_block(&mut dst, &alpha_pixels, &p),
+                Err(CompressBlockError::SelectorOutOfRange)
+            );
+            assert_eq!(dst, untouched);
+        }
+        let mut p1 = params;
+        p1.mode_mask = 1 << 1;
+        p1.selectors = [8; 16];
+        let mut dst = untouched;
+        assert_eq!(
+            encoder.compress_block(&mut dst, &opaque_pixels, &p1),
+            Err(CompressBlockError::SelectorOutOfRange)
+        );
+        assert_eq!(dst, untouched);
+    }
+
+    #[test]
+    fn encode_bc7_block_sanitizes_all_out_of_range_fields() {
+        let mut block = [0xEEu8; 16];
+        // mode >= 8 produces a clean reserved all-zero block rather than panicking.
+        let bad_mode = OptimizationResults {
+            mode: 8,
+            ..Default::default()
+        };
+        encode_bc7_block(&mut block, &bad_mode);
+        assert_eq!(block, [0u8; 16]);
+
+        // Every mode 0..=7 with maximal/unmasked values in partition, rotation, index_selector,
+        // endpoints, pbits, and selectors never panics or underflows.
+        for mode in 0..8u32 {
+            let wild = OptimizationResults {
+                mode,
+                partition: u32::MAX,
+                selectors: [255; 16],
+                alpha_selectors: [255; 16],
+                low: [[255; 4]; 3],
+                high: [[255; 4]; 3],
+                pbits: [[u32::MAX; 2]; 3],
+                rotation: u32::MAX,
+                index_selector: 1,
+            };
+            encode_bc7_block(&mut block, &wild);
+            assert_eq!(mode_of(&block), mode);
+            let mut pixels = [[0u8; 4]; 16];
+            assert!(unpack_bc7(&block, &mut pixels));
+        }
+    }
+
+    #[test]
+    fn extreme_uber_level_clamps_without_overflow_or_hang() {
+        let encoder = Bc7Enc::new();
+        let source = ramp([250, 130, 60], |i| (i * 17) as u8);
+        let mut clamped_params = CompressBlockParams::new();
+        clamped_params.uber_level = MAX_UBER_LEVEL;
+        let mut expected = [0u8; 16];
+        encoder
+            .compress_block(&mut expected, &source, &clamped_params)
+            .unwrap();
+
+        for uber in [5, 100, 0x8000_0002, u32::MAX] {
+            let mut params = CompressBlockParams::new();
+            params.uber_level = uber;
+            let mut actual = [0u8; 16];
+            encoder
+                .compress_block(&mut actual, &source, &params)
+                .unwrap();
+            assert_eq!(actual, expected, "uber_level = {uber:#x}");
+        }
+    }
+
+    #[test]
+    fn batch_compress_blocks_matches_single_block() {
+        let encoder = Bc7Enc::new();
+        let params = CompressBlockParams::new();
+        let pixels: Vec<[ColorRgba; 16]> = (0..130)
+            .map(|i| {
+                ramp([(i * 2) as u8, 180, 90], |k| {
+                    if i % 3 == 0 { (k * 16) as u8 } else { 255 }
+                })
+            })
+            .collect();
+        let mut mt = vec![[0u8; 16]; pixels.len()];
+        let mut st = vec![[0u8; 16]; pixels.len()];
+        assert!(encoder.compress_blocks(&mut mt, &pixels, &params).unwrap());
+        assert!(
+            encoder
+                .compress_blocks_on(1, &mut st, &pixels, &params)
+                .unwrap()
+        );
+        assert_eq!(mt, st);
+        assert_eq!(
+            encoder.compress_blocks(&mut mt[..2], &pixels[..3], &params),
+            Err(CompressBlockError::LengthMismatch(crate::LengthMismatch {
+                blocks: 2,
+                pixels: 3
+            }))
+        );
     }
 }

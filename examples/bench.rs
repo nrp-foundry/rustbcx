@@ -20,17 +20,20 @@ fn image(size: u32) -> Image {
     let mut random = made_up::Random { state: 7 };
     let mut image = Image::new(size, size);
     let quarter = made_up::make_image(&mut random, size, size);
+    let stride = size as usize;
+    let size64 = u64::from(size);
     for y in 0..size {
         for x in 0..size {
             let ramp = [
-                (x * 255 / size) as u8,
-                (y * 255 / size) as u8,
-                ((x + y) * 127 / size) as u8,
+                (u64::from(x) * 255 / size64) as u8,
+                (u64::from(y) * 255 / size64) as u8,
+                ((u64::from(x) + u64::from(y)) * 127 / size64) as u8,
                 255,
             ];
-            image.pixels[(x + y * size) as usize] = match (x * 2 / size, y * 2 / size) {
+            let idx = x as usize + y as usize * stride;
+            image.pixels[idx] = match (u64::from(x) * 2 / size64, u64::from(y) * 2 / size64) {
                 (0, 0) => ramp,
-                (1, 0) => quarter.pixels[(x + y * size) as usize],
+                (1, 0) => quarter.pixels[idx],
                 (0, 1) => [(x / 16 * 40) as u8, (y / 16 * 30) as u8, 90, 255],
                 _ => [
                     ramp[0] ^ (random.next() % 16) as u8,
@@ -51,10 +54,16 @@ fn time(mut work: impl FnMut()) -> f64 {
 }
 
 fn main() {
-    let size: u32 = std::env::args()
-        .nth(1)
-        .and_then(|size| size.parse().ok())
-        .unwrap_or(512);
+    let size: u32 = match std::env::args().nth(1) {
+        Some(arg) => match arg.parse::<u32>() {
+            Ok(size) if (1..=65536).contains(&size) => size,
+            _ => {
+                eprintln!("bench: size must be an integer between 1 and 65536");
+                std::process::exit(2);
+            }
+        },
+        None => 512,
+    };
     let image = image(size);
     let hdr = HdrImage::from_rgb_f32(
         size,
@@ -72,7 +81,8 @@ fn main() {
             .collect::<Vec<f32>>(),
     )
     .expect("an image");
-    let blocks = f64::from(size.div_ceil(4) * size.div_ceil(4));
+    let blocks_per_side = u64::from(size.div_ceil(4));
+    let blocks = (blocks_per_side * blocks_per_side) as f64;
     let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     println!("{size} x {size} pixels, {blocks} blocks, {threads} threads");
     println!(

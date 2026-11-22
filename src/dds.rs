@@ -8,7 +8,9 @@
 //! levels (a volume texture level by level, each with all its slices); [`Texture`] holds it
 //! level by level, and the two here put it one way and the other.
 
-use crate::texture::{Reader, Texture, TextureError, TextureFormat, texture_from_header};
+use crate::texture::{
+    MAX_TEXTURE_BYTES, Reader, Texture, TextureError, TextureFormat, texture_from_header,
+};
 
 const DDSD_CAPS: u32 = 0x1;
 const DDSD_HEIGHT: u32 = 0x2;
@@ -43,7 +45,9 @@ fn dxgi_format(format: TextureFormat, srgb: bool) -> u32 {
         (TextureFormat::Bc3, false) => 77,
         (TextureFormat::Bc3, true) => 78,
         (TextureFormat::Bc4, _) => 80,
+        (TextureFormat::Bc4Signed, _) => 81,
         (TextureFormat::Bc5, _) => 83,
+        (TextureFormat::Bc5Signed, _) => 84,
         (TextureFormat::Bc6hUnsigned, _) => 95,
         (TextureFormat::Bc6hSigned, _) => 96,
         (TextureFormat::Bc7, false) => 98,
@@ -51,19 +55,13 @@ fn dxgi_format(format: TextureFormat, srgb: bool) -> u32 {
     }
 }
 
-/// The bytes of a `.dds` file for a texture.
-///
-/// BC1, BC2, BC3, BC4 and BC5 get the old header with a FourCC (`DXT1`, `DXT3`, `DXT5`, `ATI1`,
-/// `ATI2`),
-/// which every tool reads, unless `force_dx10_header` is set; BC7, BC6H, anything marked sRGB
-/// and every texture array get the DX10 header, which is the only one that can say so. A cube
-/// map and a volume texture fit either header.
-///
-/// None when the texture is not whole ([`Texture::is_valid`]).
-pub fn write(texture: &Texture, force_dx10_header: bool) -> Option<Vec<u8>> {
+/// Builds the 128-byte (or 148-byte DX10) `.dds` header into a fixed stack buffer.
+fn encode_header(texture: &Texture, force_dx10_header: bool) -> Option<([u8; 148], usize)> {
     if !texture.is_valid() {
         return None;
     }
+    let linear_size = u32::try_from(texture.checked_image_bytes(0)?).ok()?;
+    let levels = u32::try_from(texture.levels.len()).ok()?;
     let srgb = texture.srgb && texture.format.can_be_srgb();
     let legacy_fourcc = match texture.format {
         _ if force_dx10_header || srgb || texture.layers != 0 => None,
@@ -71,19 +69,18 @@ pub fn write(texture: &Texture, force_dx10_header: bool) -> Option<Vec<u8>> {
         TextureFormat::Bc2 => Some(fourcc(*b"DXT3")),
         TextureFormat::Bc3 => Some(fourcc(*b"DXT5")),
         TextureFormat::Bc4 => Some(fourcc(*b"ATI1")),
+        TextureFormat::Bc4Signed => Some(fourcc(*b"BC4S")),
         TextureFormat::Bc5 => Some(fourcc(*b"ATI2")),
-        _ => None,
+        TextureFormat::Bc5Signed => Some(fourcc(*b"BC5S")),
+        TextureFormat::Bc6hUnsigned | TextureFormat::Bc6hSigned | TextureFormat::Bc7 => None,
     };
-    let levels = texture.levels.len() as u32;
 
-    // DDSURFACEDESC2, 31 numbers after the signature.
     let mut desc = [0u32; 31];
     desc[0] = 124;
     desc[1] = DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT | DDSD_CAPS | DDSD_LINEARSIZE;
     desc[2] = texture.height;
     desc[3] = texture.width;
-    // (The size of the first image, as for a texture of one.)
-    desc[4] = texture.image_bytes(0) as u32;
+    desc[4] = linear_size;
     if texture.depth != 0 {
         desc[1] |= DDSD_DEPTH;
         desc[5] = texture.depth;
@@ -95,7 +92,6 @@ pub fn write(texture: &Texture, force_dx10_header: bool) -> Option<Vec<u8>> {
     desc[18] = 32;
     desc[19] = DDPF_FOURCC;
     desc[20] = legacy_fourcc.unwrap_or(fourcc(*b"DX10"));
-    // (Complex: more than one surface in the file.)
     desc[26] = DDSCAPS_TEXTURE
         | if levels > 1 { DDSCAPS_MIPMAP } else { 0 }
         | if levels > 1 || texture.cube || texture.depth != 0 || texture.layers > 1 {
@@ -113,20 +109,19 @@ pub fn write(texture: &Texture, force_dx10_header: bool) -> Option<Vec<u8>> {
         0
     };
 
-    let mut file = Vec::with_capacity(148 + texture.levels.iter().map(Vec::len).sum::<usize>());
-    file.extend_from_slice(b"DDS ");
-    for value in desc {
-        file.extend_from_slice(&value.to_le_bytes());
+    let mut header = [0u8; 148];
+    header[..4].copy_from_slice(b"DDS ");
+    for (i, value) in desc.into_iter().enumerate() {
+        header[4 + i * 4..8 + i * 4].copy_from_slice(&value.to_le_bytes());
     }
+    let mut len = 128;
     if legacy_fourcc.is_none() {
-        // DDS_HEADER_DXT10: the format, the dimension, whether a cube map, the number of
-        // textures in the array (of cube maps, for an array of them), no word on alpha.
         let dimension = if texture.depth != 0 {
             D3D10_RESOURCE_DIMENSION_TEXTURE3D
         } else {
             D3D10_RESOURCE_DIMENSION_TEXTURE2D
         };
-        for value in [
+        let dx10 = [
             dxgi_format(texture.format, srgb),
             dimension,
             if texture.cube {
@@ -136,18 +131,41 @@ pub fn write(texture: &Texture, force_dx10_header: bool) -> Option<Vec<u8>> {
             },
             texture.layers.max(1),
             0,
-        ] {
-            file.extend_from_slice(&value.to_le_bytes());
+        ];
+        for (i, value) in dx10.into_iter().enumerate() {
+            header[128 + i * 4..132 + i * 4].copy_from_slice(&value.to_le_bytes());
         }
+        len = 148;
     }
+    Some((header, len))
+}
+
+/// The bytes of a `.dds` file for a texture.
+///
+/// BC1, BC2, BC3, BC4 and BC5 (including signed `BC4S` and `BC5S`) get the old header with a
+/// FourCC (`DXT1`, `DXT3`, `DXT5`, `ATI1`, `BC4S`, `ATI2`, `BC5S`), which every tool reads,
+/// unless `force_dx10_header` is set; BC7, BC6H, anything marked sRGB and every texture array
+/// get the DX10 header, which is the only one that can say so. A cube map and a volume texture
+/// fit either header.
+///
+/// None when the texture is not whole ([`Texture::is_valid`]) or its first image exceeds
+/// `u32::MAX` bytes.
+#[must_use]
+pub fn write(texture: &Texture, force_dx10_header: bool) -> Option<Vec<u8>> {
+    let (header, header_len) = encode_header(texture, force_dx10_header)?;
+    let mut total_payload = 0usize;
+    for level in &texture.levels {
+        total_payload = total_payload.checked_add(level.len())?;
+    }
+    let total_len = header_len.checked_add(total_payload)?;
+    let mut file = Vec::with_capacity(total_len);
+    file.extend_from_slice(&header[..header_len]);
     if texture.depth != 0 {
-        // A volume: level by level, as the texture holds it.
         for level in &texture.levels {
             file.extend_from_slice(level);
         }
     } else {
-        // Anything else: image by image, each with its levels.
-        for image in 0..texture.images_per_level(0) {
+        for image in 0..texture.checked_images_per_level(0)? {
             for level in 0..texture.levels.len() {
                 file.extend_from_slice(texture.image(level, image)?);
             }
@@ -156,22 +174,64 @@ pub fn write(texture: &Texture, force_dx10_header: bool) -> Option<Vec<u8>> {
     Some(file)
 }
 
-/// Reads a `.dds` file: a texture in BC1, BC2, BC3, BC4, BC5, BC6H or BC7, with its mip
-/// levels; a cube map, a texture array, an array of cube maps or a volume texture as well as a
-/// plain one. (The old FourCCs `DXT2` and `DXT4` are BC2 and BC3 with the colours multiplied by
-/// alpha; they are read as BC2 and BC3, and that the colours are multiplied is not kept.)
+/// Streams a `.dds` file for `texture` directly to `writer` without building an intermediate
+/// whole-file buffer.
 ///
 /// # Errors
 ///
-/// [`TextureError::Unsupported`] for other pixel formats, 1D textures and cube maps with faces
-/// missing, and [`TextureError::Invalid`] for a file that is not a `.dds` one or is damaged.
-// (One pass through the header, in the order the format lays it out.)
-#[allow(clippy::too_many_lines)]
-pub fn read(file: &[u8]) -> Result<Texture, TextureError> {
-    if file.len() < 4 || &file[..4] != b"DDS " {
-        return Err(TextureError::Invalid("no DDS signature"));
+/// Returns `InvalidInput` if `!texture.is_valid()` or the first image exceeds `u32::MAX` bytes,
+/// and propagates any I/O error from `writer`.
+#[cfg(feature = "std")]
+pub fn write_to(
+    texture: &Texture,
+    force_dx10_header: bool,
+    mut writer: impl std::io::Write,
+) -> std::io::Result<()> {
+    let (header, header_len) = encode_header(texture, force_dx10_header).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the texture is not valid for a .dds file",
+        )
+    })?;
+    writer.write_all(&header[..header_len])?;
+    if texture.depth != 0 {
+        for level in &texture.levels {
+            writer.write_all(level)?;
+        }
+    } else {
+        let images = texture.checked_images_per_level(0).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the texture is not valid for a .dds file",
+            )
+        })?;
+        for image in 0..images {
+            for level in 0..texture.levels.len() {
+                let slice = texture.image(level, image).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "the texture is not valid for a .dds file",
+                    )
+                })?;
+                writer.write_all(slice)?;
+            }
+        }
     }
-    let mut reader = Reader { bytes: file, at: 4 };
+    Ok(())
+}
+
+/// Parses a `.dds` header (after the 4-byte `"DDS "` signature) and returns an empty-levels
+/// [`Texture`] validated against `max_bytes`, plus the byte offset (`128` or `148`) where block
+/// data starts.
+#[allow(clippy::too_many_lines)]
+fn parse_header(
+    header_after_magic: &[u8],
+    max_bytes: usize,
+) -> Result<(Texture, usize), TextureError> {
+    let mut reader = Reader {
+        bytes: header_after_magic,
+        at: 0,
+    };
     let mut desc = [0u32; 31];
     for value in &mut desc {
         *value = reader.u32()?;
@@ -183,8 +243,6 @@ pub fn read(file: &[u8]) -> Result<Texture, TextureError> {
     if desc[19] & DDPF_FOURCC == 0 {
         return Err(TextureError::Unsupported("pixels that are not in blocks"));
     }
-    // What the old header says of the shape; the DX10 header, when there is one, says it again
-    // and is the one believed.
     let mut cube = desc[27] & DDSCAPS2_CUBEMAP != 0;
     let mut depth = if desc[27] & DDSCAPS2_VOLUME != 0 {
         desc[5].max(1)
@@ -198,6 +256,9 @@ pub fn read(file: &[u8]) -> Result<Texture, TextureError> {
         let (dxgi, dimension, misc, array_size) =
             (reader.u32()?, reader.u32()?, reader.u32()?, reader.u32()?);
         reader.u32()?;
+        if array_size == 0 {
+            return Err(TextureError::Invalid("an array size of nothing"));
+        }
         match dimension {
             D3D10_RESOURCE_DIMENSION_TEXTURE2D => {
                 cube = misc & DDS_RESOURCE_MISC_TEXTURECUBE != 0;
@@ -227,7 +288,9 @@ pub fn read(file: &[u8]) -> Result<Texture, TextureError> {
             76 | 77 => (TextureFormat::Bc3, false),
             78 => (TextureFormat::Bc3, true),
             79 | 80 => (TextureFormat::Bc4, false),
+            81 => (TextureFormat::Bc4Signed, false),
             82 | 83 => (TextureFormat::Bc5, false),
+            84 => (TextureFormat::Bc5Signed, false),
             94 | 95 => (TextureFormat::Bc6hUnsigned, false),
             96 => (TextureFormat::Bc6hSigned, false),
             97 | 98 => (TextureFormat::Bc7, false),
@@ -246,11 +309,15 @@ pub fn read(file: &[u8]) -> Result<Texture, TextureError> {
         (TextureFormat::Bc3, false)
     } else if code == fourcc(*b"ATI1") || code == fourcc(*b"BC4U") {
         (TextureFormat::Bc4, false)
+    } else if code == fourcc(*b"BC4S") {
+        (TextureFormat::Bc4Signed, false)
     } else if code == fourcc(*b"ATI2") || code == fourcc(*b"BC5U") {
         (TextureFormat::Bc5, false)
+    } else if code == fourcc(*b"BC5S") {
+        (TextureFormat::Bc5Signed, false)
     } else {
         return Err(TextureError::Unsupported(
-            "a FourCC other than DXT1 to DXT5, ATI1 and ATI2",
+            "a FourCC other than DXT1 to DXT5, ATI1, ATI2, BC4S and BC5S",
         ));
     };
 
@@ -264,7 +331,7 @@ pub fn read(file: &[u8]) -> Result<Texture, TextureError> {
         ));
     }
 
-    let mut texture = texture_from_header(
+    let texture = texture_from_header(
         format,
         srgb,
         width,
@@ -277,8 +344,36 @@ pub fn read(file: &[u8]) -> Result<Texture, TextureError> {
         } else {
             1
         },
+        max_bytes,
     )?;
-    let mut at = reader.at;
+    Ok((texture, 4 + reader.at))
+}
+
+/// Reads a `.dds` file: a texture in BC1, BC2, BC3, BC4, BC5 (unsigned or signed), BC6H or BC7,
+/// with its mip levels; a cube map, a texture array, an array of cube maps or a volume texture
+/// as well as a plain one, capped at [`MAX_TEXTURE_BYTES`] ([`read_with_limit`] for a custom
+/// budget). (The old FourCCs `DXT2` and `DXT4` are BC2 and BC3 with the colours multiplied by
+/// alpha; they are read as BC2 and BC3, and that the colours are multiplied is not kept.)
+///
+/// # Errors
+///
+/// [`TextureError::Unsupported`] for other pixel formats, 1D textures, cube maps with faces
+/// missing, and textures exceeding [`MAX_TEXTURE_BYTES`]; [`TextureError::Invalid`] for a file
+/// that is not a `.dds` one or is damaged.
+pub fn read(file: &[u8]) -> Result<Texture, TextureError> {
+    read_with_limit(file, MAX_TEXTURE_BYTES)
+}
+
+/// Reads a `.dds` file, rejecting textures whose total unpacked block data exceeds `max_bytes`.
+///
+/// # Errors
+///
+/// As [`read`], with `max_bytes` in place of [`MAX_TEXTURE_BYTES`].
+pub fn read_with_limit(file: &[u8], max_bytes: usize) -> Result<Texture, TextureError> {
+    if file.len() < 4 || &file[..4] != b"DDS " {
+        return Err(TextureError::Invalid("no DDS signature"));
+    }
+    let (mut texture, mut at) = parse_header(&file[4..], max_bytes)?;
     let mut take = |size: usize| -> Result<&[u8], TextureError> {
         let blocks = at
             .checked_add(size)
@@ -287,15 +382,139 @@ pub fn read(file: &[u8]) -> Result<Texture, TextureError> {
         at += size;
         Ok(blocks)
     };
-    if depth != 0 {
+    if texture.depth != 0 {
         for level in 0..texture.levels.len() {
-            texture.levels[level] = take(texture.level_bytes(level))?.to_vec();
+            let size = texture
+                .checked_level_bytes(level)
+                .ok_or(TextureError::Unsupported(
+                    "the texture is too large for memory",
+                ))?;
+            texture.levels[level] = take(size)?.to_vec();
         }
     } else {
-        for _ in 0..texture.images_per_level(0) {
+        let images = texture
+            .checked_images_per_level(0)
+            .ok_or(TextureError::Unsupported(
+                "the texture is too large for memory",
+            ))?;
+        for level in 0..texture.levels.len() {
+            let cap = texture
+                .checked_level_bytes(level)
+                .ok_or(TextureError::Unsupported(
+                    "the texture is too large for memory",
+                ))?;
+            texture.levels[level] = Vec::with_capacity(cap);
+        }
+        for _ in 0..images {
             for level in 0..texture.levels.len() {
-                let blocks = take(texture.image_bytes(level))?;
+                let size = texture
+                    .checked_image_bytes(level)
+                    .ok_or(TextureError::Unsupported(
+                        "the texture is too large for memory",
+                    ))?;
+                let blocks = take(size)?;
                 texture.levels[level].extend_from_slice(blocks);
+            }
+        }
+    }
+    Ok(texture)
+}
+
+/// Streams a `.dds` file from `reader`, validating the header and [`MAX_TEXTURE_BYTES`] budget
+/// before allocating or reading mip payloads.
+///
+/// # Errors
+///
+/// Propagates I/O errors from `reader` (converting `UnexpectedEof` into `InvalidData`), and
+/// wraps any [`TextureError`] in `std::io::ErrorKind::InvalidData`.
+#[cfg(feature = "std")]
+pub fn read_from(reader: impl std::io::Read) -> std::io::Result<Texture> {
+    read_from_with_limit(reader, MAX_TEXTURE_BYTES)
+}
+
+/// Streams a `.dds` file from `reader` with a custom `max_bytes` budget.
+///
+/// # Errors
+///
+/// As [`read_from`], with `max_bytes` in place of [`MAX_TEXTURE_BYTES`].
+#[cfg(feature = "std")]
+pub fn read_from_with_limit(
+    mut reader: impl std::io::Read,
+    max_bytes: usize,
+) -> std::io::Result<Texture> {
+    let invalid_data =
+        |err: TextureError| std::io::Error::new(std::io::ErrorKind::InvalidData, err);
+    let read_exact_or_short = |r: &mut dyn std::io::Read, buf: &mut [u8]| -> std::io::Result<()> {
+        r.read_exact(buf).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::UnexpectedEof {
+                invalid_data(TextureError::Invalid("the file is cut short"))
+            } else {
+                err
+            }
+        })
+    };
+
+    let mut magic = [0u8; 4];
+    if let Err(err) = reader.read_exact(&mut magic) {
+        return Err(if err.kind() == std::io::ErrorKind::UnexpectedEof {
+            invalid_data(TextureError::Invalid("no DDS signature"))
+        } else {
+            err
+        });
+    }
+    if &magic != b"DDS " {
+        return Err(invalid_data(TextureError::Invalid("no DDS signature")));
+    }
+
+    let mut header_buf = [0u8; 144];
+    read_exact_or_short(&mut reader, &mut header_buf[..124])?;
+    let is_dx10 = &header_buf[80..84] == b"DX10";
+    let header_len = if is_dx10 {
+        read_exact_or_short(&mut reader, &mut header_buf[124..144])?;
+        144
+    } else {
+        124
+    };
+
+    let (mut texture, _) =
+        parse_header(&header_buf[..header_len], max_bytes).map_err(invalid_data)?;
+    if texture.depth != 0 {
+        for level in 0..texture.levels.len() {
+            let size = texture.checked_level_bytes(level).ok_or_else(|| {
+                invalid_data(TextureError::Unsupported(
+                    "the texture is too large for memory",
+                ))
+            })?;
+            let mut buf = vec![0u8; size];
+            read_exact_or_short(&mut reader, &mut buf)?;
+            texture.levels[level] = buf;
+        }
+    } else {
+        let images = texture.checked_images_per_level(0).ok_or_else(|| {
+            invalid_data(TextureError::Unsupported(
+                "the texture is too large for memory",
+            ))
+        })?;
+        for level in 0..texture.levels.len() {
+            let size = texture.checked_level_bytes(level).ok_or_else(|| {
+                invalid_data(TextureError::Unsupported(
+                    "the texture is too large for memory",
+                ))
+            })?;
+            texture.levels[level] = vec![0u8; size];
+        }
+        for image in 0..images {
+            for level in 0..texture.levels.len() {
+                let img_size = texture.checked_image_bytes(level).ok_or_else(|| {
+                    invalid_data(TextureError::Unsupported(
+                        "the texture is too large for memory",
+                    ))
+                })?;
+                let start = image * img_size;
+                read_exact_or_short(
+                    &mut reader,
+                    &mut texture.levels[level][start..start + img_size],
+                )?;
             }
         }
     }

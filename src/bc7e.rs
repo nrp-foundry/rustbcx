@@ -21,7 +21,8 @@
 #![allow(
     clippy::collapsible_else_if,
     clippy::collapsible_if,
-    clippy::implicit_saturating_sub
+    clippy::implicit_saturating_sub,
+    clippy::trivially_copy_pass_by_ref
 )]
 
 use crate::LengthMismatch;
@@ -100,14 +101,15 @@ pub struct CompressBlockParams {
     pub uber_level: u32,
     /// How many times the endpoints are refitted to the selectors by least squares.
     pub refinement_passes: u32,
-    /// Which of mode 4's four rotations may be tried, a bit for each (must not be 0).
+    /// Which of mode 4's four rotations may be tried, a bit for each (0 falls back to all four).
     pub mode4_rotation_mask: u32,
-    /// Which of mode 4's two index arrangements may be tried, a bit for each (must not be 0).
+    /// Which of mode 4's two index arrangements may be tried, a bit for each (0 falls back to
+    /// both).
     pub mode4_index_mask: u32,
-    /// Which of mode 5's four rotations may be tried, a bit for each (must not be 0).
+    /// Which of mode 5's four rotations may be tried, a bit for each (0 falls back to all four).
     pub mode5_rotation_mask: u32,
-    /// Which of uber level 1's three selector variations are tried, a bit for each (must not
-    /// be 0).
+    /// Which of uber level 1's three selector variations are tried, a bit for each (0 falls back
+    /// to all three).
     pub uber1_mask: u32,
     /// If true, colorspace error is computed in YCbCr space, otherwise RGB.
     pub perceptual: bool,
@@ -119,6 +121,12 @@ pub struct CompressBlockParams {
     pub opaque_settings: OpaqueSettings,
     /// The settings for blocks with alpha.
     pub alpha_settings: AlphaSettings,
+}
+
+impl Default for CompressBlockParams {
+    fn default() -> Self {
+        Self::new(false)
+    }
 }
 
 impl CompressBlockParams {
@@ -478,11 +486,9 @@ const MODE_4_OPTIMAL_INDEX2: u32 = 1;
 const MODE_5_OPTIMAL_INDEX: u32 = 1;
 const MODE_0_OPTIMAL_INDEX: u32 = 2;
 
-/// The BC7 encoder with the tables it makes at start-up.
 // (The tables are by BC7 mode, as the original names them.)
 #[allow(clippy::struct_field_names)]
-#[derive(Clone)]
-pub struct Bc7e {
+struct Bc7eTables {
     /// By component value and p-bit.
     mode_1_optimal_endpoints: [[EndpointErr; 2]; 256],
     /// By component value, the high endpoint's p-bit and the low endpoint's.
@@ -497,6 +503,12 @@ pub struct Bc7e {
     mode_5_optimal_endpoints: [u32; 256],
     /// By component value, the high endpoint's p-bit and the low endpoint's.
     mode_0_optimal_endpoints: [[[EndpointErr; 2]; 2]; 256],
+}
+
+/// The BC7 encoder with the tables it makes at start-up.
+#[derive(Clone, Copy)]
+pub struct Bc7e {
+    tables: &'static Bc7eTables,
 }
 
 impl fmt::Debug for Bc7e {
@@ -542,18 +554,21 @@ fn search_endpoints(
 
 impl Bc7e {
     /// The encoder with its tables: `bc7e_compress_block_init`. The tables are made the first
-    /// time and copied from then on.
+    /// time and shared from then on.
+    #[must_use]
     pub fn new() -> Self {
-        static TABLES: std::sync::OnceLock<Bc7e> = std::sync::OnceLock::new();
-        TABLES.get_or_init(Bc7e::make_tables).clone()
+        static TABLES: std::sync::OnceLock<Bc7eTables> = std::sync::OnceLock::new();
+        Bc7e {
+            tables: TABLES.get_or_init(Bc7e::make_tables),
+        }
     }
 
     /// Makes the tables.
     // (One pass, step for step as the original's, its state shared throughout.)
     #[allow(clippy::too_many_lines)]
-    fn make_tables() -> Self {
+    fn make_tables() -> Bc7eTables {
         let empty = EndpointErr::default();
-        let mut tables = Bc7e {
+        let mut tables = Bc7eTables {
             mode_1_optimal_endpoints: [[empty; 2]; 256],
             mode_7_optimal_endpoints: [[[empty; 2]; 2]; 256],
             mode_6_optimal_endpoints: Box::new([[[empty; 2]; 2]; 256]),
@@ -1017,7 +1032,7 @@ impl Bc7e {
         b: u32,
         pixels: &[ColorQuadI],
     ) -> (u64, i32) {
-        let table = &self.mode_1_optimal_endpoints;
+        let table = &self.tables.mode_1_optimal_endpoints;
         let (r, g, b) = (r as usize, g as usize, b as usize);
 
         let mut best_err = u32::MAX;
@@ -1086,15 +1101,15 @@ impl Bc7e {
 
         let (er, eg, eb) = if wide {
             (
-                self.mode_4_optimal_endpoints3[r],
-                self.mode_4_optimal_endpoints3[g],
-                self.mode_4_optimal_endpoints3[b],
+                self.tables.mode_4_optimal_endpoints3[r],
+                self.tables.mode_4_optimal_endpoints3[g],
+                self.tables.mode_4_optimal_endpoints3[b],
             )
         } else {
             (
-                self.mode_4_optimal_endpoints2[r],
-                self.mode_4_optimal_endpoints2[g],
-                self.mode_4_optimal_endpoints2[b],
+                self.tables.mode_4_optimal_endpoints2[r],
+                self.tables.mode_4_optimal_endpoints2[g],
+                self.tables.mode_4_optimal_endpoints2[b],
             )
         };
 
@@ -1161,7 +1176,7 @@ impl Bc7e {
         b: u32,
         pixels: &[ColorQuadI],
     ) -> (u64, i32) {
-        let table = &self.mode_0_optimal_endpoints;
+        let table = &self.tables.mode_0_optimal_endpoints;
         let (r, g, b) = (r as usize, g as usize, b as usize);
 
         let mut best_err = u32::MAX;
@@ -1316,7 +1331,7 @@ impl Bc7e {
         pixels: &[ColorQuadI],
     ) -> (u64, i32) {
         let total_err = Self::pack_mode67_to_one_color(
-            &self.mode_6_optimal_endpoints,
+            &self.tables.mode_6_optimal_endpoints,
             WEIGHTS4[MODE_6_OPTIMAL_INDEX as usize],
             params,
             results,
@@ -1340,7 +1355,7 @@ impl Bc7e {
         pixels: &[ColorQuadI],
     ) -> (u64, i32) {
         let total_err = Self::pack_mode67_to_one_color(
-            &self.mode_7_optimal_endpoints,
+            &self.tables.mode_7_optimal_endpoints,
             WEIGHTS2[MODE_7_OPTIMAL_INDEX as usize],
             params,
             results,
@@ -1642,28 +1657,87 @@ fn evaluate_solution_with(
                 lb *= -db;
                 la *= -da;
 
-                for i in 0..num_pixels {
-                    let c = &pixels[i];
-                    let r = c[0] as f32;
-                    let g = c[1] as f32;
-                    let b = c[2] as f32;
-                    let a = c[3] as f32;
+                if lanes {
+                    for chunk in 0..chunks {
+                        let (r, g, b, a) = (
+                            lane(0, chunk),
+                            lane(1, chunk),
+                            lane(2, chunk),
+                            lane(3, chunk),
+                        );
 
-                    let mut best_sel = fmath::floor(
-                        ((r * dr + lr) + (g * dg + lg) + (b * db + lb) + (a * da + la)) * f
-                            + 0.5f32,
-                    );
-                    best_sel = clampf(best_sel, 1.0, (n - 1) as f32);
+                        let best_sel = r
+                            .mul(F4::splat(dr))
+                            .add(F4::splat(lr))
+                            .add(g.mul(F4::splat(dg)).add(F4::splat(lg)))
+                            .add(b.mul(F4::splat(db)).add(F4::splat(lb)))
+                            .add(a.mul(F4::splat(da)).add(F4::splat(la)))
+                            .mul(F4::splat(f))
+                            .add(F4::splat(0.5f32))
+                            .floor()
+                            .greater(F4::splat(1.0))
+                            .lesser(F4::splat((n - 1) as f32));
+                        let best_sel0 = best_sel.sub(F4::splat(1.0));
 
-                    let best_sel0 = best_sel - 1.0;
+                        let sel0 = best_sel0.to_i4();
+                        let sel1 = best_sel.to_i4();
+                        let (s0, s1) = (sel0.to_array(), sel1.to_array());
+                        let gather = |s: [i32; 4], ch: usize| {
+                            F4::from_array([
+                                weighted_colors[s[0] as usize][ch],
+                                weighted_colors[s[1] as usize][ch],
+                                weighted_colors[s[2] as usize][ch],
+                                weighted_colors[s[3] as usize][ch],
+                            ])
+                        };
+                        let eval_err = |s: [i32; 4]| {
+                            let d0 = gather(s, 0).sub(r);
+                            let d1 = gather(s, 1).sub(g);
+                            let d2 = gather(s, 2).sub(b);
+                            let d3 = gather(s, 3).sub(a);
+                            F4::splat(wr)
+                                .mul(d0)
+                                .mul(d0)
+                                .add(F4::splat(wg).mul(d1).mul(d1))
+                                .add(F4::splat(wb).mul(d2).mul(d2))
+                                .add(F4::splat(wa).mul(d3).mul(d3))
+                        };
 
-                    let err0 = err_rgba(&weighted_colors[f2i(best_sel0) as usize], r, g, b, a);
-                    let err1 = err_rgba(&weighted_colors[f2i(best_sel) as usize], r, g, b, a);
+                        let err0 = eval_err(s0);
+                        let err1 = eval_err(s1);
+                        let min_err = err0.lesser(err1);
+                        let chosen = min_err.where_equal(err0, sel0, sel1);
 
-                    let min_err = minimumf(err0, err1);
-                    total_errf += min_err;
-                    results.selectors_temp[i] =
-                        f2i(if min_err == err0 { best_sel0 } else { best_sel });
+                        let (min_err, chosen) = (min_err.to_array(), chosen.to_array());
+                        for (l, i) in (chunk * 4..num_pixels).take(4).enumerate() {
+                            total_errf += min_err[l];
+                            results.selectors_temp[i] = chosen[l];
+                        }
+                    }
+                } else {
+                    for i in 0..num_pixels {
+                        let c = &pixels[i];
+                        let r = c[0] as f32;
+                        let g = c[1] as f32;
+                        let b = c[2] as f32;
+                        let a = c[3] as f32;
+
+                        let mut best_sel = fmath::floor(
+                            ((r * dr + lr) + (g * dg + lg) + (b * db + lb) + (a * da + la)) * f
+                                + 0.5f32,
+                        );
+                        best_sel = clampf(best_sel, 1.0, (n - 1) as f32);
+
+                        let best_sel0 = best_sel - 1.0;
+
+                        let err0 = err_rgba(&weighted_colors[f2i(best_sel0) as usize], r, g, b, a);
+                        let err1 = err_rgba(&weighted_colors[f2i(best_sel) as usize], r, g, b, a);
+
+                        let min_err = minimumf(err0, err1);
+                        total_errf += min_err;
+                        results.selectors_temp[i] =
+                            f2i(if min_err == err0 { best_sel0 } else { best_sel });
+                    }
                 }
             } else if n == 8 {
                 if lanes {
@@ -1781,25 +1855,77 @@ fn evaluate_solution_with(
                 lg *= -dg;
                 lb *= -db;
 
-                for i in 0..num_pixels {
-                    let c = &pixels[i];
-                    let r = c[0] as f32;
-                    let g = c[1] as f32;
-                    let b = c[2] as f32;
+                if lanes {
+                    for chunk in 0..chunks {
+                        let (r, g, b) = (lane(0, chunk), lane(1, chunk), lane(2, chunk));
 
-                    let mut best_sel =
-                        fmath::floor(((r * dr + lr) + (g * dg + lg) + (b * db + lb)) * f + 0.5f32);
-                    best_sel = clampf(best_sel, 1.0, (n - 1) as f32);
+                        let best_sel = r
+                            .mul(F4::splat(dr))
+                            .add(F4::splat(lr))
+                            .add(g.mul(F4::splat(dg)).add(F4::splat(lg)))
+                            .add(b.mul(F4::splat(db)).add(F4::splat(lb)))
+                            .mul(F4::splat(f))
+                            .add(F4::splat(0.5f32))
+                            .floor()
+                            .greater(F4::splat(1.0))
+                            .lesser(F4::splat((n - 1) as f32));
+                        let best_sel0 = best_sel.sub(F4::splat(1.0));
 
-                    let best_sel0 = best_sel - 1.0;
+                        let sel0 = best_sel0.to_i4();
+                        let sel1 = best_sel.to_i4();
+                        let (s0, s1) = (sel0.to_array(), sel1.to_array());
+                        let gather = |s: [i32; 4], ch: usize| {
+                            F4::from_array([
+                                weighted_colors[s[0] as usize][ch],
+                                weighted_colors[s[1] as usize][ch],
+                                weighted_colors[s[2] as usize][ch],
+                                weighted_colors[s[3] as usize][ch],
+                            ])
+                        };
+                        let eval_err = |s: [i32; 4]| {
+                            let d0 = gather(s, 0).sub(r);
+                            let d1 = gather(s, 1).sub(g);
+                            let d2 = gather(s, 2).sub(b);
+                            F4::splat(wr)
+                                .mul(d0)
+                                .mul(d0)
+                                .add(F4::splat(wg).mul(d1).mul(d1))
+                                .add(F4::splat(wb).mul(d2).mul(d2))
+                        };
 
-                    let err0 = err_rgb(&weighted_colors[f2i(best_sel0) as usize], r, g, b);
-                    let err1 = err_rgb(&weighted_colors[f2i(best_sel) as usize], r, g, b);
+                        let err0 = eval_err(s0);
+                        let err1 = eval_err(s1);
+                        let min_err = err0.lesser(err1);
+                        let chosen = min_err.where_equal(err0, sel0, sel1);
 
-                    let min_err = minimumf(err0, err1);
-                    total_errf += min_err;
-                    results.selectors_temp[i] =
-                        f2i(if min_err == err0 { best_sel0 } else { best_sel });
+                        let (min_err, chosen) = (min_err.to_array(), chosen.to_array());
+                        for (l, i) in (chunk * 4..num_pixels).take(4).enumerate() {
+                            total_errf += min_err[l];
+                            results.selectors_temp[i] = chosen[l];
+                        }
+                    }
+                } else {
+                    for i in 0..num_pixels {
+                        let c = &pixels[i];
+                        let r = c[0] as f32;
+                        let g = c[1] as f32;
+                        let b = c[2] as f32;
+
+                        let mut best_sel = fmath::floor(
+                            ((r * dr + lr) + (g * dg + lg) + (b * db + lb)) * f + 0.5f32,
+                        );
+                        best_sel = clampf(best_sel, 1.0, (n - 1) as f32);
+
+                        let best_sel0 = best_sel - 1.0;
+
+                        let err0 = err_rgb(&weighted_colors[f2i(best_sel0) as usize], r, g, b);
+                        let err1 = err_rgb(&weighted_colors[f2i(best_sel) as usize], r, g, b);
+
+                        let min_err = minimumf(err0, err1);
+                        total_errf += min_err;
+                        results.selectors_temp[i] =
+                            f2i(if min_err == err0 { best_sel0 } else { best_sel });
+                    }
                 }
             } else if n == 8 {
                 if lanes {
@@ -3953,6 +4079,35 @@ impl Bc7e {
             );
         }
 
+        // Fallback if all alpha modes in `alpha_settings` were disabled: pack as Mode 6 with
+        // alpha so transparency and colour are preserved instead of emitting opaque black Mode 0.
+        if best_err == u64::MAX {
+            let mut params6 = *params;
+            for c in 0..4 {
+                params6.weights[c] = params6.weights[c]
+                    .wrapping_mul(comp_params.alpha_settings.mode67_error_weight_mul[c]);
+            }
+            let mut results6 = ColorCellCompressorResults::new();
+            params6.selector_weights = &WEIGHTS4;
+            params6.selector_weightsx = &WEIGHTS4X;
+            params6.num_selector_weights = 16;
+            params6.comp_bits = 7;
+            params6.has_pbits = true;
+            params6.endpoints_share_pbit = false;
+            params6.has_alpha = true;
+            self.color_cell_compression(6, &params6, &mut results6, comp_params, pixels, true);
+
+            opt_results.mode = 6;
+            opt_results.index_selector = 0;
+            opt_results.rotation = 0;
+            opt_results.partition = 0;
+            opt_results.low[0] = results6.low_endpoint;
+            opt_results.high[0] = results6.high_endpoint;
+            opt_results.pbits[0][0] = results6.pbits[0];
+            opt_results.pbits[0][1] = results6.pbits[1];
+            opt_results.selectors = results6.selectors;
+        }
+
         encode_bc7_block(block, &opt_results);
     }
 
@@ -4229,14 +4384,21 @@ impl Bc7e {
             }
         }
 
+        // Fallback if all opaque modes in `opaque_settings.use_mode` were disabled: pack as
+        // Mode 6 rather than emitting all-black Mode 0.
+        if best_err == u64::MAX {
+            self.handle_opaque_block_mode6(block, pixels, comp_params, params);
+            return;
+        }
+
         encode_bc7_block(block, &opt_results);
     }
 
     // all solid color blocks can be 100% perfectly encoded with just mode 5
     fn handle_block_solid(&self, block: &mut [u8; 16], cr: u32, cg: u32, cb: u32, ca: u32) {
-        let er = self.mode_5_optimal_endpoints[cr as usize];
-        let eg = self.mode_5_optimal_endpoints[cg as usize];
-        let eb = self.mode_5_optimal_endpoints[cb as usize];
+        let er = self.tables.mode_5_optimal_endpoints[cr as usize];
+        let eg = self.tables.mode_5_optimal_endpoints[cg as usize];
+        let eb = self.tables.mode_5_optimal_endpoints[cb as usize];
 
         let mut opt = OptimizationResults::new();
         opt.mode = 5;
@@ -4300,10 +4462,22 @@ impl Bc7e {
         pixels: &[ColorRgba; 16],
         comp_params: &CompressBlockParams,
     ) {
-        debug_assert!(comp_params.mode4_rotation_mask != 0);
-        debug_assert!(comp_params.mode4_index_mask != 0);
-        debug_assert!(comp_params.mode5_rotation_mask != 0);
-        debug_assert!(comp_params.uber1_mask != 0);
+        let mut comp_params = *comp_params;
+        if comp_params.mode4_rotation_mask.trailing_zeros() >= 4 {
+            comp_params.mode4_rotation_mask = 0xF;
+        }
+        if comp_params.mode4_index_mask.trailing_zeros() >= 2 {
+            comp_params.mode4_index_mask = 3;
+        }
+        if comp_params.mode5_rotation_mask.trailing_zeros() >= 4 {
+            comp_params.mode5_rotation_mask = 0xF;
+        }
+        if comp_params.uber1_mask.trailing_zeros() >= 3 {
+            comp_params.uber1_mask = 7;
+        }
+        comp_params.uber_level = comp_params.uber_level.min(MAX_UBER_LEVEL);
+        comp_params.refinement_passes = comp_params.refinement_passes.min(64);
+        let comp_params = &comp_params;
 
         let mut params = ColorCellCompressorParams::new();
         params.weights = comp_params.weights;
@@ -4726,5 +4900,81 @@ mod tests {
                 pixels: 3
             })
         );
+    }
+
+    #[test]
+    fn zero_masks_extreme_counts_and_disabled_modes_fall_back_cleanly() {
+        assert_eq!(
+            CompressBlockParams::default(),
+            CompressBlockParams::new(false)
+        );
+        let encoder = Bc7e::new();
+        let alpha_pixels: [ColorRgba; 16] =
+            std::array::from_fn(|i| [(i * 15) as u8, 120, 60, (i * 10) as u8]);
+        let opaque_pixels: [ColorRgba; 16] =
+            std::array::from_fn(|i| [(i * 15) as u8, 120, 60, 255]);
+
+        // Zero masks + absurd uber_level + absurd refinement_passes do not panic or hang.
+        let params = CompressBlockParams {
+            mode4_rotation_mask: 0,
+            mode4_index_mask: 0,
+            mode5_rotation_mask: 0,
+            uber1_mask: 0,
+            uber_level: 0x8000_0002,
+            refinement_passes: u32::MAX,
+            ..CompressBlockParams::default()
+        };
+        let mut block = [0u8; 16];
+        encoder.compress_block(&mut block, &alpha_pixels, &params);
+        assert!(worst_difference(&unpacked(&block), &alpha_pixels) <= 16);
+        encoder.compress_block(&mut block, &opaque_pixels, &params);
+        assert!(worst_difference(&unpacked(&block), &opaque_pixels) <= 8);
+
+        // Disabling all modes in `use_mode*` falls back to Mode 6 instead of opaque black Mode 0.
+        let mut disabled = CompressBlockParams::default();
+        disabled.opaque_settings.use_mode = [false; 7];
+        disabled.alpha_settings.use_mode4 = false;
+        disabled.alpha_settings.use_mode5 = false;
+        disabled.alpha_settings.use_mode6 = false;
+        disabled.alpha_settings.use_mode7 = false;
+
+        encoder.compress_block(&mut block, &alpha_pixels, &disabled);
+        assert_eq!(mode_of(&block), 6);
+        assert!(worst_difference(&unpacked(&block), &alpha_pixels) <= 16);
+
+        encoder.compress_block(&mut block, &opaque_pixels, &disabled);
+        assert_eq!(mode_of(&block), 6);
+        assert!(worst_difference(&unpacked(&block), &opaque_pixels) <= 8);
+    }
+
+    #[test]
+    fn linear_mode6_lanes_match_scalar_even_on_collapsed_endpoints() {
+        let mut params = ColorCellCompressorParams::new();
+        params.num_selector_weights = 16;
+        params.selector_weights = &WEIGHTS4;
+        params.selector_weightsx = &WEIGHTS4X;
+        params.comp_bits = 7;
+        params.has_pbits = true;
+        for has_alpha in [false, true] {
+            params.has_alpha = has_alpha;
+            let pixels: [ColorQuadI; 16] =
+                std::array::from_fn(|i| [i as i32 * 16, 100, 200 - i as i32 * 5, i as i32 * 17]);
+            for (low, high) in [
+                ([64, 64, 64, 64], [64, 64, 64, 64]),
+                ([10, 20, 30, 0], [120, 110, 100, 127]),
+            ] {
+                let mut one = ColorCellCompressorResults::new();
+                let mut four = ColorCellCompressorResults::new();
+                one.best_overall_err = u64::MAX;
+                four.best_overall_err = u64::MAX;
+                let e1 =
+                    evaluate_solution_with(&low, &high, &[0, 1], &params, &mut one, &pixels, false);
+                let e4 =
+                    evaluate_solution_with(&low, &high, &[0, 1], &params, &mut four, &pixels, true);
+                assert_eq!(e1, e4);
+                assert_eq!(one.selectors_temp, four.selectors_temp);
+                assert_eq!(one.selectors, four.selectors);
+            }
+        }
     }
 }

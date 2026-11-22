@@ -67,6 +67,10 @@ struct IntEndPntPair {
 /// `INTColor::F16ToINT`
 fn f16_to_int(f: u16, signed: bool) -> i32 {
     let mut input = f;
+    if (input & F16EM_MASK) > 0x7c00 {
+        // Not a number: treat as zero rather than clamping to max HDR white/black.
+        return 0;
+    }
     if signed {
         let s = input & F16S_MASK;
         input &= F16EM_MASK;
@@ -328,8 +332,9 @@ fn optimize_rgb(points: &[HdrColorA; 16], steps: u32, index: &[usize]) -> ([f32;
 
     let f_ab = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
 
-    // Single color block.. no need to root-find
-    if f_ab < f32::MIN_POSITIVE {
+    // Single color block (or extreme float range whose squared span overflows f32).. no need to
+    // root-find
+    if f_ab < f32::MIN_POSITIVE || !f_ab.is_finite() {
         return (x, y);
     }
 
@@ -484,8 +489,42 @@ fn optimize_rgb(points: &[HdrColorA; 16], steps: u32, index: &[usize]) -> ([f32;
     (x, y)
 }
 
+/// Sanitizes non-finite channel values (`NaN` -> `0.0`, `+Inf` -> `65504.0`, `-Inf` ->
+/// `-65504.0` when signed else `0.0`) while leaving all finite floats untouched.
+#[inline]
+fn sanitize_non_finite_channel(v: f32, signed: bool) -> f32 {
+    if v.is_finite() {
+        v
+    } else if v.is_nan() {
+        0.0
+    } else if v.is_sign_positive() {
+        65504.0
+    } else if signed {
+        -65504.0
+    } else {
+        0.0
+    }
+}
+
 /// `D3DX_BC6H::Encode`
 fn encode(block: &mut [u8; 16], signed: bool, pixels: &[HdrColorA; 16]) {
+    let sanitized;
+    let pixels = if pixels
+        .iter()
+        .any(|p| !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite())
+    {
+        sanitized = pixels.map(|p| {
+            [
+                sanitize_non_finite_channel(p[0], signed),
+                sanitize_non_finite_channel(p[1], signed),
+                sanitize_non_finite_channel(p[2], signed),
+                p[3],
+            ]
+        });
+        &sanitized
+    } else {
+        pixels
+    };
     let mut ep = EncodeParams::new(pixels, signed);
 
     ep.mode = 0;
@@ -1116,12 +1155,16 @@ fn rough_mse(ep: &mut EncodeParams) -> f32 {
         // handle simple cases
         debug_assert!(np > 0);
         if np == 1 {
-            ep.unq_end_pts[ep.shape][p].a = ep.i_pixels[pix_idx[0]];
-            ep.unq_end_pts[ep.shape][p].b = ep.i_pixels[pix_idx[0]];
+            let mut a = ep.i_pixels[pix_idx[0]];
+            int_color_clamp(&mut a, if ep.signed { -F16MAX } else { 0 }, F16MAX);
+            ep.unq_end_pts[ep.shape][p] = IntEndPntPair { a, b: a };
             continue;
         } else if np == 2 {
-            ep.unq_end_pts[ep.shape][p].a = ep.i_pixels[pix_idx[0]];
-            ep.unq_end_pts[ep.shape][p].b = ep.i_pixels[pix_idx[1]];
+            let (mut a, mut b) = (ep.i_pixels[pix_idx[0]], ep.i_pixels[pix_idx[1]]);
+            let low = if ep.signed { -F16MAX } else { 0 };
+            int_color_clamp(&mut a, low, F16MAX);
+            int_color_clamp(&mut b, low, F16MAX);
+            ep.unq_end_pts[ep.shape][p] = IntEndPntPair { a, b };
             continue;
         }
 
@@ -1150,15 +1193,83 @@ fn rough_mse(ep: &mut EncodeParams) -> f32 {
 //=====================================================================================
 
 /// Packs sixteen pixels, in rows from the top, into an unsigned BC6H block (`EncodeBC6HU`).
-/// A value below zero is packed as zero, and one too large for a half as the largest half.
+/// A value below zero (or `NaN`) is packed as zero, and one too large for a half (including
+/// `+Inf`) as the largest half.
 pub fn encode_bc6hu(dst: &mut [u8; 16], pixels: &[HdrColorA; 16]) {
     encode(dst, false, pixels);
 }
 
 /// Packs sixteen pixels, in rows from the top, into a signed BC6H block (`EncodeBC6HS`). A
-/// value too large for a half, either way, is packed as the largest half of its sign.
+/// value too large for a half, either way (including `±Inf`), is packed as the largest half of
+/// its sign, and `NaN` as zero.
 pub fn encode_bc6hs(dst: &mut [u8; 16], pixels: &[HdrColorA; 16]) {
     encode(dst, true, pixels);
+}
+
+/// Packs many sets of sixteen HDR pixels into unsigned BC6H blocks across all the machine's
+/// threads. [`encode_bc6hu_blocks_on`] takes the number of threads.
+///
+/// # Errors
+///
+/// Returns [`crate::LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is packed then.
+pub fn encode_bc6hu_blocks(
+    blocks: &mut [[u8; 16]],
+    pixels: &[[HdrColorA; 16]],
+) -> Result<(), crate::LengthMismatch> {
+    encode_bc6hu_blocks_on(0, blocks, pixels)
+}
+
+/// [`encode_bc6hu_blocks`] on a number of threads: 0 for all the machine has, 1 to stay on the
+/// calling thread.
+///
+/// # Errors
+///
+/// Returns [`crate::LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is packed then.
+pub fn encode_bc6hu_blocks_on(
+    threads: u32,
+    blocks: &mut [[u8; 16]],
+    pixels: &[[HdrColorA; 16]],
+) -> Result<(), crate::LengthMismatch> {
+    crate::LengthMismatch::check(blocks.len(), pixels.len())?;
+    crate::parallel::for_each_run(blocks, pixels, threads, |blocks, pixels| {
+        for (block, pixel_block) in blocks.iter_mut().zip(pixels) {
+            encode_bc6hu(block, pixel_block);
+        }
+    });
+    Ok(())
+}
+
+/// Packs many sets of sixteen HDR pixels into signed BC6H blocks across all the machine's
+/// threads. [`encode_bc6hs_blocks_on`] takes the number of threads.
+///
+/// # Errors
+///
+/// Returns [`crate::LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is packed then.
+pub fn encode_bc6hs_blocks(
+    blocks: &mut [[u8; 16]],
+    pixels: &[[HdrColorA; 16]],
+) -> Result<(), crate::LengthMismatch> {
+    encode_bc6hs_blocks_on(0, blocks, pixels)
+}
+
+/// [`encode_bc6hs_blocks`] on a number of threads: 0 for all the machine has, 1 to stay on the
+/// calling thread.
+///
+/// # Errors
+///
+/// Returns [`crate::LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is packed then.
+pub fn encode_bc6hs_blocks_on(
+    threads: u32,
+    blocks: &mut [[u8; 16]],
+    pixels: &[[HdrColorA; 16]],
+) -> Result<(), crate::LengthMismatch> {
+    crate::LengthMismatch::check(blocks.len(), pixels.len())?;
+    crate::parallel::for_each_run(blocks, pixels, threads, |blocks, pixels| {
+        for (block, pixel_block) in blocks.iter_mut().zip(pixels) {
+            encode_bc6hs(block, pixel_block);
+        }
+    });
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1308,5 +1419,57 @@ mod tests {
             ),
             (0, 3, 4, 1, 4, 4)
         );
+    }
+
+    #[test]
+    fn nan_and_infinities_follow_documented_clamping() {
+        // NaN -> 0, +Inf -> 65504, -Inf -> 0 (unsigned) or -65504 (signed).
+        let nan_pixels = [[f32::NAN, -f32::NAN, -0.0, 1.0]; 16];
+        let mut block = [0u8; 16];
+        encode_bc6hu(&mut block, &nan_pixels);
+        assert_eq!(unpack(&block, false), vec![[0.0; 3]; 16]);
+        encode_bc6hs(&mut block, &nan_pixels);
+        assert_eq!(unpack(&block, true), vec![[0.0; 3]; 16]);
+
+        let inf_pixels = [[f32::INFINITY, f32::NEG_INFINITY, 1e25, 1.0]; 16];
+        encode_bc6hu(&mut block, &inf_pixels);
+        for px in unpack(&block, false) {
+            assert!((px[0] - 65504.0).abs() <= 64.0, "{px:?}");
+            assert_eq!(px[1], 0.0);
+            assert!((px[2] - 65504.0).abs() <= 64.0, "{px:?}");
+        }
+        encode_bc6hs(&mut block, &inf_pixels);
+        for px in unpack(&block, true) {
+            assert!((px[0] - 65504.0).abs() <= 2048.0, "{px:?}");
+            assert!((px[1] - (-65504.0)).abs() <= 2048.0, "{px:?}");
+            assert!((px[2] - 65504.0).abs() <= 2048.0, "{px:?}");
+        }
+    }
+
+    #[test]
+    fn batch_encode_bc6hu_and_bc6hs_match_single_blocks() {
+        let pixels: Vec<[HdrColorA; 16]> = (0..70)
+            .map(|i| {
+                std::array::from_fn(|k| {
+                    [
+                        -0.5 + i as f32 * 0.02 + k as f32 * 0.01,
+                        1.0 + k as f32 * 0.03,
+                        0.25,
+                        1.0,
+                    ]
+                })
+            })
+            .collect();
+        let mut u_mt = vec![[0u8; 16]; pixels.len()];
+        let mut u_st = vec![[0u8; 16]; pixels.len()];
+        encode_bc6hu_blocks(&mut u_mt, &pixels).unwrap();
+        encode_bc6hu_blocks_on(1, &mut u_st, &pixels).unwrap();
+        assert_eq!(u_mt, u_st);
+
+        let mut s_mt = vec![[0u8; 16]; pixels.len()];
+        let mut s_st = vec![[0u8; 16]; pixels.len()];
+        encode_bc6hs_blocks(&mut s_mt, &pixels).unwrap();
+        encode_bc6hs_blocks_on(1, &mut s_st, &pixels).unwrap();
+        assert_eq!(s_mt, s_st);
     }
 }

@@ -497,6 +497,7 @@ fn unpack_bc7_mode6(data_chunks: &[u64; 2], pixels: &mut [ColorRgba; 16]) -> boo
 
 /// Unpacks a BC7 block of any mode to 16 pixels, in rows from the top. False (and the pixels
 /// all zero) for a block that is of no mode.
+#[must_use]
 pub fn unpack_bc7(block: &[u8; 16], pixels: &mut [ColorRgba; 16]) -> bool {
     let mode = FIRST_BYTE_TO_MODE[usize::from(block[0])];
     let bits = u128::from_le_bytes(*block);
@@ -511,6 +512,45 @@ pub fn unpack_bc7(block: &[u8; 16], pixels: &mut [ColorRgba; 16]) -> bool {
             false
         }
     }
+}
+
+/// Unpacks many BC7 blocks, one into each set of sixteen pixels, across all the machine's
+/// threads. Returns `Ok(true)` if every block unpacked, or `Ok(false)` if any block had no mode
+/// (its sixteen pixels are then zero). [`unpack_blocks_on`] takes the number of threads.
+///
+/// # Errors
+///
+/// Returns [`crate::LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is unpacked then.
+pub fn unpack_blocks(
+    blocks: &[[u8; 16]],
+    pixels: &mut [[ColorRgba; 16]],
+) -> Result<bool, crate::LengthMismatch> {
+    unpack_blocks_on(0, blocks, pixels)
+}
+
+/// [`unpack_blocks`] on a number of threads: 0 for all the machine has, 1 to stay on the calling
+/// thread.
+///
+/// # Errors
+///
+/// Returns [`crate::LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is unpacked then.
+pub fn unpack_blocks_on(
+    threads: u32,
+    blocks: &[[u8; 16]],
+    pixels: &mut [[ColorRgba; 16]],
+) -> Result<bool, crate::LengthMismatch> {
+    crate::LengthMismatch::check(blocks.len(), pixels.len())?;
+    let all_ok = std::sync::atomic::AtomicBool::new(true);
+    crate::parallel::for_each_run(pixels, blocks, threads, |pixels, blocks| {
+        let mut chunk_ok = true;
+        for (pixel_block, block) in pixels.iter_mut().zip(blocks) {
+            chunk_ok &= unpack_bc7(block, pixel_block);
+        }
+        if !chunk_ok {
+            all_ok.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    Ok(all_ok.into_inner())
 }
 
 #[cfg(test)]
@@ -541,5 +581,40 @@ mod tests {
         assert!(unpack_bc7(&block, &mut pixels));
         assert_eq!(pixels[0], [0, 0, 0, 0]);
         assert_eq!(pixels[15], [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn batch_unpack_matches_single_block_and_checks_lengths() {
+        let mut valid = [0u8; 16];
+        valid[..8].copy_from_slice(&0xFFFF_FFFF_FFFF_FFC0u64.to_le_bytes());
+        valid[8] = 1;
+        let blocks: Vec<[u8; 16]> = (0..130)
+            .map(|i| {
+                let mut b = valid;
+                if i % 5 == 0 {
+                    b[15] = 0xF0;
+                }
+                b
+            })
+            .collect();
+        let mut out_all = vec![[[0u8; 4]; 16]; blocks.len()];
+        let mut out_one = vec![[[0u8; 4]; 16]; blocks.len()];
+        assert!(unpack_blocks(&blocks, &mut out_all).unwrap());
+        assert!(unpack_blocks_on(1, &blocks, &mut out_one).unwrap());
+        assert_eq!(out_all, out_one);
+
+        let mut mixed = blocks;
+        mixed[77] = [0u8; 16];
+        let mut out_mixed = vec![[[9u8; 4]; 16]; mixed.len()];
+        assert!(!unpack_blocks_on(3, &mixed, &mut out_mixed).unwrap());
+        assert_eq!(out_mixed[77], [[0u8; 4]; 16]);
+
+        assert_eq!(
+            unpack_blocks(&[[0u8; 16]; 2], &mut [[[0u8; 4]; 16]; 3]),
+            Err(crate::LengthMismatch {
+                blocks: 2,
+                pixels: 3
+            })
+        );
     }
 }

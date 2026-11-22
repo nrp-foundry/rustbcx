@@ -706,11 +706,81 @@ pub fn unpack_bc6h_half(block: &[u8; 16], is_signed: bool) -> [RgbHalf; 16] {
     decompressed
 }
 
+/// Unpacks many BC6H blocks to sets of 16 half-float RGB pixels across all the machine's
+/// threads. [`unpack_blocks_bc6h_half_on`] takes the number of threads.
+///
+/// # Errors
+///
+/// Returns [`crate::LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is unpacked then.
+pub fn unpack_blocks_bc6h_half(
+    blocks: &[[u8; 16]],
+    pixels: &mut [[RgbHalf; 16]],
+    is_signed: bool,
+) -> Result<(), crate::LengthMismatch> {
+    unpack_blocks_bc6h_half_on(0, blocks, pixels, is_signed)
+}
+
+/// [`unpack_blocks_bc6h_half`] on a number of threads: 0 for all the machine has, 1 to stay on
+/// the calling thread.
+///
+/// # Errors
+///
+/// Returns [`crate::LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is unpacked then.
+pub fn unpack_blocks_bc6h_half_on(
+    threads: u32,
+    blocks: &[[u8; 16]],
+    pixels: &mut [[RgbHalf; 16]],
+    is_signed: bool,
+) -> Result<(), crate::LengthMismatch> {
+    crate::LengthMismatch::check(blocks.len(), pixels.len())?;
+    crate::parallel::for_each_run(pixels, blocks, threads, |pixels, blocks| {
+        for (pixel_block, block) in pixels.iter_mut().zip(blocks) {
+            *pixel_block = unpack_bc6h_half(block, is_signed);
+        }
+    });
+    Ok(())
+}
+
 /// Unpacks a BC6H block to 16 pixels of floats, in rows from the top: [`unpack_bc6h_half`] with
 /// each half widened ([`half_to_float`]).
 #[must_use]
 pub fn unpack_bc6h_float(block: &[u8; 16], is_signed: bool) -> [[f32; 3]; 16] {
     unpack_bc6h_half(block, is_signed).map(|pixel| pixel.map(half_to_float))
+}
+
+/// Unpacks many BC6H blocks to sets of 16 float RGB pixels across all the machine's threads.
+/// [`unpack_blocks_bc6h_float_on`] takes the number of threads.
+///
+/// # Errors
+///
+/// Returns [`crate::LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is unpacked then.
+pub fn unpack_blocks_bc6h_float(
+    blocks: &[[u8; 16]],
+    pixels: &mut [[[f32; 3]; 16]],
+    is_signed: bool,
+) -> Result<(), crate::LengthMismatch> {
+    unpack_blocks_bc6h_float_on(0, blocks, pixels, is_signed)
+}
+
+/// [`unpack_blocks_bc6h_float`] on a number of threads: 0 for all the machine has, 1 to stay on
+/// the calling thread.
+///
+/// # Errors
+///
+/// Returns [`crate::LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is unpacked then.
+pub fn unpack_blocks_bc6h_float_on(
+    threads: u32,
+    blocks: &[[u8; 16]],
+    pixels: &mut [[[f32; 3]; 16]],
+    is_signed: bool,
+) -> Result<(), crate::LengthMismatch> {
+    crate::LengthMismatch::check(blocks.len(), pixels.len())?;
+    crate::parallel::for_each_run(pixels, blocks, threads, |pixels, blocks| {
+        for (pixel_block, block) in pixels.iter_mut().zip(blocks) {
+            *pixel_block = unpack_bc6h_float(block, is_signed);
+        }
+    });
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -754,6 +824,12 @@ pub struct Bc6hEncSettings {
     /// How many of the 32 partitions, the most promising first, are tried in full for the
     /// two-subset modes. 0 leaves those modes out.
     pub fast_skip_threshold: u32,
+}
+
+impl Default for Bc6hEncSettings {
+    fn default() -> Self {
+        Self::basic()
+    }
 }
 
 impl Bc6hEncSettings {
@@ -2238,12 +2314,25 @@ fn compress_block_bc6h_core(state: &mut Bc6hEncState) {
     }
 }
 
+/// Sanitizes an IEEE half bit pattern for unsigned `BC6H_UF16` encoding: finite non-negative
+/// halves (`0x0000..=0x7bff`) are kept as-is, `+Inf` (`0x7c00`) clamps to the largest finite
+/// half (`0x7bff`), and `-0.0` (`0x8000`), negative halves, `-Inf`, and `NaN` map to `0`.
+#[inline]
+fn sanitize_uf16(half: u16) -> u16 {
+    if half <= 0x7bff {
+        half
+    } else if half == 0x7c00 {
+        0x7bff
+    } else {
+        0
+    }
+}
+
 /// Packs 16 pixels of HDR colour, in rows from the top, into an unsigned BC6H block
 /// (`BC6H_UF16`): `CompressBlocksBC6H` for one block.
 ///
-/// The pixels are half floats of zero or above. A half with its sign bit set is not a negative
-/// number to this packer but a very large one, as in the original: clamp negative values to
-/// zero first.
+/// Finite non-negative halves (`0x0000..=0x7bff`) are packed directly; `-0.0` (`0x8000`),
+/// negative halves, `-Inf`, and `NaN` are clamped to `0`, and `+Inf` (`0x7c00`) to `0x7bff`.
 pub fn compress_block_bc6h(
     block: &mut [u8; 16],
     pixels: &[RgbHalf; 16],
@@ -2265,7 +2354,7 @@ pub fn compress_block_bc6h(
     // load_block_interleaved_16bit
     for (k, pixel) in pixels.iter().enumerate() {
         for p in 0..3 {
-            state.block[16 * p + k] = f32::from(pixel[p]);
+            state.block[16 * p + k] = f32::from(sanitize_uf16(pixel[p]));
         }
     }
 
@@ -2280,6 +2369,53 @@ pub fn compress_block_bc6h(
     {
         bytes.copy_from_slice(&word.to_le_bytes());
     }
+}
+
+/// Packs 16 float RGB pixels into an unsigned BC6H block (`BC6H_UF16`), converting each channel
+/// with [`float_to_half`] and clamping negative values, `-0.0`, and `NaN` to `0` and `+Inf` /
+/// values above half-float range to `65504.0`.
+pub fn compress_block_bc6h_float(
+    block: &mut [u8; 16],
+    pixels: &[[f32; 3]; 16],
+    settings: &Bc6hEncSettings,
+) {
+    let halves = pixels.map(|pixel| pixel.map(float_to_half));
+    compress_block_bc6h(block, &halves, settings);
+}
+
+/// Packs many blocks of float RGB pixels into unsigned BC6H blocks across all the machine's
+/// threads. [`compress_blocks_bc6h_float_on`] takes the number of threads.
+///
+/// # Errors
+///
+/// When there is not a block for each sixteen pixels; nothing is packed then.
+pub fn compress_blocks_bc6h_float(
+    blocks: &mut [[u8; 16]],
+    pixels: &[[[f32; 3]; 16]],
+    settings: &Bc6hEncSettings,
+) -> Result<(), crate::LengthMismatch> {
+    compress_blocks_bc6h_float_on(0, blocks, pixels, settings)
+}
+
+/// [`compress_blocks_bc6h_float`] on a number of threads: 0 for all the machine has, 1 to stay
+/// on the calling thread.
+///
+/// # Errors
+///
+/// When there is not a block for each sixteen pixels; nothing is packed then.
+pub fn compress_blocks_bc6h_float_on(
+    threads: u32,
+    blocks: &mut [[u8; 16]],
+    pixels: &[[[f32; 3]; 16]],
+    settings: &Bc6hEncSettings,
+) -> Result<(), crate::LengthMismatch> {
+    crate::LengthMismatch::check(blocks.len(), pixels.len())?;
+    crate::parallel::for_each_run(blocks, pixels, threads, |blocks, pixels| {
+        for (block, pixel_block) in blocks.iter_mut().zip(pixels) {
+            compress_block_bc6h_float(block, pixel_block, settings);
+        }
+    });
+    Ok(())
 }
 
 /// Packs many blocks, one for each sixteen pixels. The work is shared out among all the
@@ -2463,5 +2599,68 @@ mod tests {
             unpack_bc6h_float(&bits.to_le_bytes(), false)[15],
             [65504.0; 3]
         );
+    }
+
+    #[test]
+    fn negative_zero_and_non_finite_halves_do_not_blow_out_to_white() {
+        assert_eq!(Bc6hEncSettings::default(), Bc6hEncSettings::basic());
+        let settings = Bc6hEncSettings::default();
+
+        // -0.0 (0x8000), negative finite (-1.0 = 0xbc00), -Inf (0xfc00), NaN (0x7e00, 0xfe00)
+        // must all clamp to 0.0 rather than blowing out to 65504.0; +Inf (0x7c00) clamps to
+        // 65504.0.
+        let mut pixels = [[0x8000u16, 0xbc00, 0xfc00]; 16];
+        pixels[1] = [0x7e00, 0xfe00, 0x0000];
+        let mut block = [0u8; 16];
+        compress_block_bc6h(&mut block, &pixels, &settings);
+        let unpacked = unpack_bc6h_float(&block, false);
+        assert_eq!(unpacked, [[0.0; 3]; 16]);
+
+        let inf_pixels = [[0x7c00u16, 0x8000, 0x7e00]; 16];
+        compress_block_bc6h(&mut block, &inf_pixels, &settings);
+        let unpacked_inf = unpack_bc6h_float(&block, false);
+        for px in &unpacked_inf {
+            assert!((px[0] - 65504.0).abs() <= 64.0, "{px:?}");
+            assert_eq!(px[1], 0.0);
+            assert_eq!(px[2], 0.0);
+        }
+
+        // Float helper handles -0.0, negatives, NaN, and +Inf symmetrically.
+        let float_pixels = [[-0.0f32, -5.0, f32::NAN]; 16];
+        compress_block_bc6h_float(&mut block, &float_pixels, &settings);
+        assert_eq!(unpack_bc6h_float(&block, false), [[0.0; 3]; 16]);
+    }
+
+    #[test]
+    fn batch_float_compress_and_unpack_helpers_match_single_blocks() {
+        let settings = Bc6hEncSettings::fast();
+        let float_blocks: Vec<[[f32; 3]; 16]> = (0..130)
+            .map(|i| {
+                std::array::from_fn(|k| {
+                    [
+                        i as f32 * 0.05 + k as f32 * 0.01,
+                        0.5 + k as f32 * 0.02,
+                        if k == 0 { -0.0 } else { 1.0 },
+                    ]
+                })
+            })
+            .collect();
+        let mut packed_mt = vec![[0u8; 16]; float_blocks.len()];
+        let mut packed_st = vec![[0u8; 16]; float_blocks.len()];
+        compress_blocks_bc6h_float(&mut packed_mt, &float_blocks, &settings).unwrap();
+        compress_blocks_bc6h_float_on(1, &mut packed_st, &float_blocks, &settings).unwrap();
+        assert_eq!(packed_mt, packed_st);
+
+        let mut halves_mt = vec![[[0u16; 3]; 16]; packed_mt.len()];
+        let mut halves_st = vec![[[0u16; 3]; 16]; packed_mt.len()];
+        unpack_blocks_bc6h_half(&packed_mt, &mut halves_mt, false).unwrap();
+        unpack_blocks_bc6h_half_on(1, &packed_mt, &mut halves_st, false).unwrap();
+        assert_eq!(halves_mt, halves_st);
+
+        let mut floats_mt = vec![[[0.0f32; 3]; 16]; packed_mt.len()];
+        let mut floats_st = vec![[[0.0f32; 3]; 16]; packed_mt.len()];
+        unpack_blocks_bc6h_float(&packed_mt, &mut floats_mt, false).unwrap();
+        unpack_blocks_bc6h_float_on(1, &packed_mt, &mut floats_st, false).unwrap();
+        assert_eq!(floats_mt, floats_st);
     }
 }

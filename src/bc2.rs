@@ -6,17 +6,37 @@
 //! [`crate::rgbcx`] as BC3's are; the unpacker is compared with bcdec's `bcdec_bc2`.)
 
 use crate::rgbcx::{self, Bc1ApproxMode, Color32, Rgbcx};
-use crate::{halves, halves_mut};
+use crate::{LengthMismatch, halves, halves_mut, parallel};
 use core::cmp::Ordering;
+
+/// Checks once upfront that `pixels` can hold 16 values `stride` apart without `i * stride`
+/// wrapping around, returning the index of the 16th value.
+#[inline]
+fn last_strided_index(len: usize, stride: usize) -> usize {
+    let last = stride.checked_mul(15).expect("stride * 15 overflows usize");
+    assert!(
+        len > last,
+        "slice of length {len} is too short for 16 values at stride {stride}"
+    );
+    last
+}
 
 /// Packs sixteen alphas, `stride` bytes apart in `pixels`, to the alpha half of a BC2 block:
 /// each to the nearest of the sixteen levels (0, 17, 34 ... 255), four bits a pixel in rows
 /// from the top, the low bits first.
+///
+/// # Panics
+///
+/// Panics if `stride * 15` overflows `usize` or `pixels.len() <= stride * 15`.
 pub fn encode_bc2_alpha(dst: &mut [u8; 8], pixels: &[u8], stride: usize) {
-    for (row, byte_pair) in dst.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+    let last = last_strided_index(pixels.len(), stride);
+    let pixels = &pixels[..=last];
+    let mut offset = 0usize;
+    for byte_pair in dst.as_chunks_mut::<2>().0 {
         let mut bits = 0u16;
         for x in 0..4 {
-            let alpha = u16::from(pixels[(row * 4 + x) * stride]);
+            let alpha = u16::from(pixels[offset]);
+            offset += stride;
             bits |= ((alpha + 8) / 17) << (x * 4);
         }
         byte_pair.copy_from_slice(&bits.to_le_bytes());
@@ -24,9 +44,17 @@ pub fn encode_bc2_alpha(dst: &mut [u8; 8], pixels: &[u8], stride: usize) {
 }
 
 /// Unpacks the alpha half of a BC2 block to sixteen values, `stride` bytes apart in `pixels`.
+///
+/// # Panics
+///
+/// Panics if `stride * 15` overflows `usize` or `pixels.len() <= stride * 15`.
 pub fn unpack_bc2_alpha(block: &[u8; 8], pixels: &mut [u8], stride: usize) {
+    let last = last_strided_index(pixels.len(), stride);
+    let pixels = &mut pixels[..=last];
+    let mut offset = 0usize;
     for i in 0..16 {
-        pixels[i * stride] = ((block[i / 2] >> ((i % 2) * 4)) & 15) * 17;
+        pixels[offset] = ((block[i / 2] >> ((i % 2) * 4)) & 15) * 17;
+        offset += stride;
     }
 }
 
@@ -110,6 +138,78 @@ pub fn unpack_bc2(block: &[u8; 16], pixels: &mut [Color32; 16], mode: Bc1ApproxM
         *pixel = colors[usize::from((color[4 + i / 4] >> ((i % 4) * 2)) & 3)];
     }
     unpack_bc2_alpha(alpha, &mut pixels.as_flattened_mut()[3..], 4);
+}
+
+/// Encodes many 4x4 RGBA blocks to BC2 across all the machine's threads.
+/// [`encode_bc2_blocks_on`] takes the number of threads.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is packed then.
+pub fn encode_bc2_blocks(
+    encoder: &Rgbcx,
+    level: u32,
+    blocks: &mut [[u8; 16]],
+    pixels: &[[Color32; 16]],
+) -> Result<(), LengthMismatch> {
+    encode_bc2_blocks_on(0, encoder, level, blocks, pixels)
+}
+
+/// [`encode_bc2_blocks`] on a number of threads: 0 for all the machine has, 1 to stay on the
+/// calling thread.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is packed then.
+pub fn encode_bc2_blocks_on(
+    threads: u32,
+    encoder: &Rgbcx,
+    level: u32,
+    blocks: &mut [[u8; 16]],
+    pixels: &[[Color32; 16]],
+) -> Result<(), LengthMismatch> {
+    LengthMismatch::check(blocks.len(), pixels.len())?;
+    parallel::for_each_run(blocks, pixels, threads, |blocks, pixels| {
+        for (block, pixel_block) in blocks.iter_mut().zip(pixels) {
+            encode_bc2(encoder, level, block, pixel_block);
+        }
+    });
+    Ok(())
+}
+
+/// Unpacks many BC2 blocks to sets of 16 RGBA pixels across all the machine's threads.
+/// [`unpack_bc2_blocks_on`] takes the number of threads.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is unpacked then.
+pub fn unpack_bc2_blocks(
+    blocks: &[[u8; 16]],
+    pixels: &mut [[Color32; 16]],
+    mode: Bc1ApproxMode,
+) -> Result<(), LengthMismatch> {
+    unpack_bc2_blocks_on(0, blocks, pixels, mode)
+}
+
+/// [`unpack_bc2_blocks`] on a number of threads: 0 for all the machine has, 1 to stay on the
+/// calling thread.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is unpacked then.
+pub fn unpack_bc2_blocks_on(
+    threads: u32,
+    blocks: &[[u8; 16]],
+    pixels: &mut [[Color32; 16]],
+    mode: Bc1ApproxMode,
+) -> Result<(), LengthMismatch> {
+    LengthMismatch::check(blocks.len(), pixels.len())?;
+    parallel::for_each_run(pixels, blocks, threads, |pixels, blocks| {
+        for (pixel_block, block) in pixels.iter_mut().zip(blocks) {
+            unpack_bc2(block, pixel_block, mode);
+        }
+    });
+    Ok(())
 }
 
 #[cfg(test)]
@@ -215,6 +315,70 @@ mod tests {
             pixels
                 .iter()
                 .all(|pixel| *pixel == pixels[0] && pixel[3] == 255)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "stride * 15 overflows usize")]
+    fn encode_alpha_rejects_wrapping_stride() {
+        let mut block = [0u8; 8];
+        encode_bc2_alpha(&mut block, &[255u8; 64], usize::MAX / 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "stride * 15 overflows usize")]
+    fn unpack_alpha_rejects_wrapping_stride() {
+        let mut pixels = [0u8; 64];
+        unpack_bc2_alpha(&[0u8; 8], &mut pixels, usize::MAX / 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "too short")]
+    fn encode_alpha_rejects_short_slice() {
+        let mut block = [0u8; 8];
+        encode_bc2_alpha(&mut block, &[0u8; 60], 4);
+    }
+
+    #[test]
+    fn batch_encode_and_unpack_match_single_blocks() {
+        let encoder = Rgbcx::default();
+        let pixels: Vec<[Color32; 16]> = (0..130u32)
+            .map(|b| {
+                std::array::from_fn(|i| {
+                    [
+                        (b + i as u32 * 5) as u8,
+                        (200u32.wrapping_sub(b)) as u8,
+                        (i * 15) as u8,
+                        ((i % 16) * 17) as u8,
+                    ]
+                })
+            })
+            .collect();
+        let mut blocks_mt = vec![[0u8; 16]; pixels.len()];
+        let mut blocks_st = vec![[0u8; 16]; pixels.len()];
+        encode_bc2_blocks(&encoder, 5, &mut blocks_mt, &pixels).unwrap();
+        encode_bc2_blocks_on(1, &encoder, 5, &mut blocks_st, &pixels).unwrap();
+        assert_eq!(blocks_mt, blocks_st);
+
+        let mut unpacked_mt = vec![[[0u8; 4]; 16]; pixels.len()];
+        let mut unpacked_st = vec![[[0u8; 4]; 16]; pixels.len()];
+        unpack_bc2_blocks(&blocks_mt, &mut unpacked_mt, Bc1ApproxMode::Ideal).unwrap();
+        unpack_bc2_blocks_on(1, &blocks_mt, &mut unpacked_st, Bc1ApproxMode::Ideal).unwrap();
+        assert_eq!(unpacked_mt, unpacked_st);
+
+        assert_eq!(
+            encode_bc2_blocks(&encoder, 5, &mut [[0u8; 16]; 1], &pixels[..2]),
+            Err(LengthMismatch {
+                blocks: 1,
+                pixels: 2
+            })
+        );
+        assert_eq!(
+            unpack_bc2_blocks(&blocks_mt[..2], &mut unpacked_mt[..1], Bc1ApproxMode::Ideal),
+            Err(LengthMismatch {
+                blocks: 2,
+                pixels: 1
+            })
         );
     }
 }

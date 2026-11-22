@@ -2,16 +2,188 @@
 //! the first to and from `.png`, `.bmp` and `.jpg` files and the second to and from `.exr`
 //! files.
 
+#[cfg(all(feature = "std", any(feature = "image-io", feature = "exr")))]
 use std::path::Path;
 
 use crate::bc6h::{RgbHalf, float_to_half, half_to_float};
 use crate::bc7decomp::ColorRgba;
+#[cfg(feature = "image-io")]
 use crate::stb_image::{self, LoadError, LoadOptions};
+#[cfg(feature = "image-io")]
 use crate::stb_image_write::{self, WriteOptions};
+#[cfg(feature = "exr")]
 use crate::tinyexr::{self, ChannelData, ChannelInfo, ExrError, ExrHeader, ExrImage};
 
+/// Checked pixel count `width * height` in `usize`.
+#[inline]
+pub(crate) fn checked_pixel_count(width: u32, height: u32) -> Option<usize> {
+    usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)
+}
+
+/// How [`Image::half_filtered`] (and [`crate::texture::compress_with_mip_filter`]) combines
+/// texels into the next mip level.
+///
+/// On even dimensions each output pixel covers a 2×2 footprint; on odd dimensions greater
+/// than 1 (for instance 5 → 2 or 7 → 3) a 3-tap polyphase box kernel weights every source
+/// column and row in proportion to its overlap with the destination texel so the last column
+/// and row are never discarded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MipFilter {
+    /// Linear box filter on the stored 8-bit values, with polyphase weighting on odd dimensions.
+    #[default]
+    Box,
+    /// Converts RGB from sRGB to linear light, averages with polyphase weights, and converts
+    /// back to sRGB; alpha is averaged linearly.
+    SrgbLinear,
+    /// Weights RGB by alpha (premultiplied-alpha downsampling) so transparent texels do not
+    /// bleed their colour into opaque edges; falls back to unweighted RGB when all covered
+    /// texels have zero alpha.
+    AlphaWeighted,
+    /// Unpacks RGB from `[0, 255]` tangent-space normal components to `[-1, 1]`, averages the
+    /// 3D vector, renormalizes to unit length (falling back to `(0, 0, 1)` if degenerate), and
+    /// packs back to `[0, 255]`; alpha is averaged linearly.
+    NormalMap,
+}
+
+fn srgb_tables() -> &'static ([f32; 256], [f32; 255]) {
+    static TABLES: std::sync::OnceLock<([f32; 256], [f32; 255])> = std::sync::OnceLock::new();
+    TABLES.get_or_init(|| {
+        let to_lin = |s: f64| -> f32 {
+            if s <= 0.04045 {
+                (s / 12.92) as f32
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4) as f32
+            }
+        };
+        let decode = std::array::from_fn(|i| to_lin(i as f64 / 255.0));
+        let midpoints = std::array::from_fn(|i| to_lin((i as f64 + 0.5) / 255.0));
+        (decode, midpoints)
+    })
+}
+
+/// 1D polyphase box filter taps `(src_index, weight)` for downsampling `src_len` (`>= 1`) into
+/// `dst_len = (src_len / 2).max(1)` at `dst_idx`.
+#[inline]
+fn polyphase_taps(src_len: u32, dst_idx: u32) -> ([(u32, u32); 3], usize, u32) {
+    let dst_len = (src_len / 2).max(1);
+    if src_len == 1 {
+        ([(0, 1), (0, 0), (0, 0)], 1, 1)
+    } else if src_len.is_multiple_of(2) {
+        ([(dst_idx * 2, 1), (dst_idx * 2 + 1, 1), (0, 0)], 2, 2)
+    } else {
+        (
+            [
+                (dst_idx * 2, dst_len - dst_idx),
+                (dst_idx * 2 + 1, dst_len),
+                (dst_idx * 2 + 2, dst_idx + 1),
+            ],
+            3,
+            src_len,
+        )
+    }
+}
+
+/// Accumulates weighted `ColorRgba` samples according to `filter` and finishes one output pixel.
+fn filter_samples(
+    filter: MipFilter,
+    total_weight: u128,
+    mut visit: impl FnMut(&mut dyn FnMut(ColorRgba, u128)),
+) -> ColorRgba {
+    match filter {
+        MipFilter::Box => {
+            let mut acc = [0u128; 4];
+            visit(&mut |px, w| {
+                for c in 0..4 {
+                    acc[c] += u128::from(px[c]) * w;
+                }
+            });
+            let half = total_weight / 2;
+            std::array::from_fn(|c| ((acc[c] + half) / total_weight) as u8)
+        }
+        MipFilter::SrgbLinear => {
+            let (decode, midpoints) = srgb_tables();
+            let mut rgb = [0.0f64; 3];
+            let mut alpha = 0u128;
+            visit(&mut |px, w| {
+                let wf = w as f64;
+                for c in 0..3 {
+                    rgb[c] += f64::from(decode[px[c] as usize]) * wf;
+                }
+                alpha += u128::from(px[3]) * w;
+            });
+            let inv = 1.0 / (total_weight as f64);
+            let encode = |lin: f64| midpoints.partition_point(|&m| f64::from(m) < lin) as u8;
+            [
+                encode(rgb[0] * inv),
+                encode(rgb[1] * inv),
+                encode(rgb[2] * inv),
+                ((alpha + total_weight / 2) / total_weight) as u8,
+            ]
+        }
+        MipFilter::AlphaWeighted => {
+            let mut premul = [0u128; 3];
+            let mut unweighted = [0u128; 3];
+            let mut alpha_sum = 0u128;
+            visit(&mut |px, w| {
+                let aw = u128::from(px[3]) * w;
+                for c in 0..3 {
+                    premul[c] += u128::from(px[c]) * aw;
+                    unweighted[c] += u128::from(px[c]) * w;
+                }
+                alpha_sum += aw;
+            });
+            let out_a = ((alpha_sum + total_weight / 2) / total_weight) as u8;
+            if alpha_sum > 0 {
+                let half = alpha_sum / 2;
+                [
+                    ((premul[0] + half) / alpha_sum) as u8,
+                    ((premul[1] + half) / alpha_sum) as u8,
+                    ((premul[2] + half) / alpha_sum) as u8,
+                    out_a,
+                ]
+            } else {
+                let half = total_weight / 2;
+                [
+                    ((unweighted[0] + half) / total_weight) as u8,
+                    ((unweighted[1] + half) / total_weight) as u8,
+                    ((unweighted[2] + half) / total_weight) as u8,
+                    out_a,
+                ]
+            }
+        }
+        MipFilter::NormalMap => {
+            let mut vec3 = [0.0f64; 3];
+            let mut alpha = 0u128;
+            visit(&mut |px, w| {
+                let wf = w as f64;
+                for c in 0..3 {
+                    let n = (f64::from(px[c]) / 255.0) * 2.0 - 1.0;
+                    vec3[c] += n * wf;
+                }
+                alpha += u128::from(px[3]) * w;
+            });
+            let len_sq = vec3[0] * vec3[0] + vec3[1] * vec3[1] + vec3[2] * vec3[2];
+            let unit = if len_sq > 1e-20 {
+                let inv = 1.0 / len_sq.sqrt();
+                [vec3[0] * inv, vec3[1] * inv, vec3[2] * inv]
+            } else {
+                [0.0, 0.0, 1.0]
+            };
+            let pack = |v: f64| ((v * 0.5 + 0.5) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            [
+                pack(unit[0]),
+                pack(unit[1]),
+                pack(unit[2]),
+                ((alpha + total_weight / 2) / total_weight) as u8,
+            ]
+        }
+    }
+}
+
 /// Two images, or the slices of a volume, that have to be of one size and are not.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SizeMismatch {
     /// The width and height of the first.
     pub first: (u32, u32),
@@ -54,19 +226,40 @@ pub struct Image {
 
 impl Image {
     /// An image of this size, black and opaque (as `bc7enc_rdo`'s `image_u8` starts).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `width * height` overflows `usize`.
     #[must_use]
     pub fn new(width: u32, height: u32) -> Image {
+        let len = checked_pixel_count(width, height).expect("image dimensions overflow usize");
         Image {
             width,
             height,
-            pixels: vec![[0, 0, 0, 255]; width as usize * height as usize],
+            pixels: vec![[0, 0, 0, 255]; len],
         }
+    }
+
+    /// Fallible counterpart to [`Image::new`]: returns `None` if `width * height` overflows
+    /// `usize` or cannot be allocated.
+    #[must_use]
+    pub fn try_new(width: u32, height: u32) -> Option<Image> {
+        let len = checked_pixel_count(width, height)?;
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(len).ok()?;
+        pixels.resize(len, [0, 0, 0, 255]);
+        Some(Image {
+            width,
+            height,
+            pixels,
+        })
     }
 
     /// An image from its pixels. None when there are not `width * height` of them.
     #[must_use]
     pub fn from_pixels(width: u32, height: u32, pixels: Vec<ColorRgba>) -> Option<Image> {
-        (pixels.len() == width as usize * height as usize).then_some(Image {
+        let len = checked_pixel_count(width, height)?;
+        (pixels.len() == len).then_some(Image {
             width,
             height,
             pixels,
@@ -77,7 +270,8 @@ impl Image {
     /// `width * height * 4` of them.
     #[must_use]
     pub fn from_rgba8(width: u32, height: u32, bytes: &[u8]) -> Option<Image> {
-        if bytes.len() != width as usize * height as usize * 4 {
+        let byte_len = checked_pixel_count(width, height)?.checked_mul(4)?;
+        if bytes.len() != byte_len {
             return None;
         }
         Some(Image {
@@ -98,22 +292,62 @@ impl Image {
         self.pixels.as_flattened()
     }
 
-    /// The pixel at a place.
+    /// The pixel at `(x, y)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `x >= self.width` or `y >= self.height`, or if `self.pixels` is shorter than
+    /// `width * height`.
     #[must_use]
     pub fn pixel(&self, x: u32, y: u32) -> ColorRgba {
+        assert!(
+            x < self.width && y < self.height,
+            "pixel ({x}, {y}) out of bounds for {}x{} image",
+            self.width,
+            self.height
+        );
         self.pixels[x as usize + y as usize * self.width as usize]
     }
 
-    /// The pixel at a place, the place brought inside the image first.
+    /// The pixel at a place, the place brought inside the image first (`[0; 4]` if empty).
     pub(crate) fn get_clamped(&self, x: i32, y: i32) -> ColorRgba {
-        let x = x.clamp(0, self.width as i32 - 1);
-        let y = y.clamp(0, self.height as i32 - 1);
-        self.pixels[x as usize + y as usize * self.width as usize]
+        if self.width == 0 || self.height == 0 || self.pixels.is_empty() {
+            return [0; 4];
+        }
+        let x = if x <= 0 {
+            0
+        } else {
+            (x as u32).min(self.width - 1)
+        };
+        let y = if y <= 0 {
+            0
+        } else {
+            (y as u32).min(self.height - 1)
+        };
+        self.pixel(x, y)
     }
 
     /// The 4x4 block at a place counted in blocks: `image_u8::get_block`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the 4x4 block at `(bx, by)` extends beyond `(self.width, self.height)`.
     #[must_use]
     pub fn get_block(&self, bx: u32, by: u32) -> [ColorRgba; 16] {
+        let px_end = bx
+            .checked_mul(4)
+            .and_then(|x| x.checked_add(4))
+            .expect("block x coordinate overflows u32");
+        let py_end = by
+            .checked_mul(4)
+            .and_then(|y| y.checked_add(4))
+            .expect("block y coordinate overflows u32");
+        assert!(
+            px_end <= self.width && py_end <= self.height,
+            "block ({bx}, {by}) out of bounds for {}x{} image",
+            self.width,
+            self.height
+        );
         let mut block = [[0u8; 4]; 16];
         for y in 0..4usize {
             let at = bx as usize * 4 + (by as usize * 4 + y) * self.width as usize;
@@ -123,7 +357,25 @@ impl Image {
     }
 
     /// Puts a 4x4 block at a place counted in blocks: `image_u8::set_block`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the 4x4 block at `(bx, by)` extends beyond `(self.width, self.height)`.
     pub fn set_block(&mut self, bx: u32, by: u32, block: &[ColorRgba; 16]) {
+        let px_end = bx
+            .checked_mul(4)
+            .and_then(|x| x.checked_add(4))
+            .expect("block x coordinate overflows u32");
+        let py_end = by
+            .checked_mul(4)
+            .and_then(|y| y.checked_add(4))
+            .expect("block y coordinate overflows u32");
+        assert!(
+            px_end <= self.width && py_end <= self.height,
+            "block ({bx}, {by}) out of bounds for {}x{} image",
+            self.width,
+            self.height
+        );
         for y in 0..4usize {
             let at = bx as usize * 4 + (by as usize * 4 + y) * self.width as usize;
             self.pixels[at..at + 4].copy_from_slice(&block[y * 4..y * 4 + 4]);
@@ -134,16 +386,21 @@ impl Image {
     /// below by repeating the last column and row: `image_u8::crop_dup_borders`.
     pub fn crop_dup_borders(&mut self, width: u32, height: u32) {
         let (orig_w, orig_h) = (self.width, self.height);
-        if orig_w == width && orig_h == height {
+        if orig_w == width
+            && orig_h == height
+            && checked_pixel_count(orig_w, orig_h) == Some(self.pixels.len())
+        {
             return;
         }
         let mut new_image = Image::new(width, height);
-        for y in 0..orig_h.min(height) {
-            for x in 0..orig_w.min(width) {
-                new_image.pixels[x as usize + y as usize * width as usize] = self.pixel(x, y);
+        if checked_pixel_count(orig_w, orig_h)
+            .is_some_and(|need| orig_w != 0 && orig_h != 0 && self.pixels.len() >= need)
+        {
+            for y in 0..orig_h.min(height) {
+                for x in 0..orig_w.min(width) {
+                    new_image.pixels[x as usize + y as usize * width as usize] = self.pixel(x, y);
+                }
             }
-        }
-        if orig_w != 0 && orig_h != 0 {
             // (From the new image, as the C++ reads it: the corner past both edges comes from
             // pixels the first pass has filled.)
             if width > orig_w {
@@ -166,12 +423,15 @@ impl Image {
         *self = new_image;
     }
 
-    /// The image at half the size each way (rounded down, but never to nothing), each pixel the
-    /// average of the two by two it covers, rounded to nearest: the next mip level. The values
-    /// are averaged as they are stored, alpha like the rest. (The crate's own: `bc7enc_rdo`
-    /// makes no mip levels.)
+    /// The image at half the size each way (rounded down, but never to nothing unless the image
+    /// itself is empty), each pixel the average of the two by two it covers, rounded to nearest:
+    /// the next mip level. The values are averaged as they are stored, alpha like the rest. (The
+    /// crate's own: `bc7enc_rdo` makes no mip levels.)
     #[must_use]
     pub fn half(&self) -> Image {
+        if self.width == 0 || self.height == 0 || self.pixels.is_empty() {
+            return Image::default();
+        }
         let (width, height) = ((self.width / 2).max(1), (self.height / 2).max(1));
         let mut half = Image::new(width, height);
         for y in 0..height {
@@ -203,6 +463,35 @@ impl Image {
         half
     }
 
+    /// Downsamples the image to its next mip level using `filter` ([`MipFilter::Box`],
+    /// [`MipFilter::SrgbLinear`], [`MipFilter::AlphaWeighted`], or [`MipFilter::NormalMap`]),
+    /// with 3-tap polyphase box weighting on odd dimensions so trailing columns and rows are
+    /// never dropped. Returns [`Image::default`] if the image is empty.
+    #[must_use]
+    pub fn half_filtered(&self, filter: MipFilter) -> Image {
+        if self.width == 0 || self.height == 0 || self.pixels.is_empty() {
+            return Image::default();
+        }
+        let (width, height) = ((self.width / 2).max(1), (self.height / 2).max(1));
+        let mut half = Image::new(width, height);
+        for y in 0..height {
+            let (ytaps, yn, ysum) = polyphase_taps(self.height, y);
+            for x in 0..width {
+                let (xtaps, xn, xsum) = polyphase_taps(self.width, x);
+                let total_weight = u128::from(xsum) * u128::from(ysum);
+                half.pixels[x as usize + y as usize * width as usize] =
+                    filter_samples(filter, total_weight, |emit| {
+                        for &(sy, wy) in &ytaps[..yn] {
+                            for &(sx, wx) in &xtaps[..xn] {
+                                emit(self.pixel(sx, sy), u128::from(wx) * u128::from(wy));
+                            }
+                        }
+                    });
+            }
+        }
+        half
+    }
+
     /// The image at half the size each way, each pixel the average of the two by two it covers
     /// in this image and in `behind`, an image of the same size: two slices of a volume to one
     /// of its next mip level. With itself behind it, [`Image::half`].
@@ -212,7 +501,8 @@ impl Image {
     /// When the two are not of one size.
     pub fn half_with(&self, behind: &Image) -> Result<Image, SizeMismatch> {
         SizeMismatch::check((self.width, self.height), (behind.width, behind.height))?;
-        if self.width == 0 || self.height == 0 {
+        if self.width == 0 || self.height == 0 || self.pixels.is_empty() || behind.pixels.is_empty()
+        {
             return Ok(Image::default());
         }
         let (width, height) = ((self.width / 2).max(1), (self.height / 2).max(1));
@@ -272,15 +562,75 @@ impl Image {
             .collect()
     }
 
+    /// Downsamples a 3D volume's slices to the next mip level using `filter` and 3D polyphase
+    /// box weighting across X, Y and Z.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SizeMismatch`] if the slices do not all share the same width and height.
+    pub fn half_volume_filtered(
+        slices: &[Image],
+        filter: MipFilter,
+    ) -> Result<Vec<Image>, SizeMismatch> {
+        let Some(first) = slices.first() else {
+            return Ok(Vec::new());
+        };
+        for slice in slices {
+            SizeMismatch::check((first.width, first.height), (slice.width, slice.height))?;
+        }
+        let Ok(src_depth) = u32::try_from(slices.len()) else {
+            return Ok(Vec::new());
+        };
+        let dst_depth = (src_depth / 2).max(1);
+        if first.width == 0 || first.height == 0 || slices.iter().any(|s| s.pixels.is_empty()) {
+            return Ok(vec![Image::default(); dst_depth as usize]);
+        }
+        let (width, height) = ((first.width / 2).max(1), (first.height / 2).max(1));
+        let mut out = Vec::with_capacity(dst_depth as usize);
+        for z in 0..dst_depth {
+            let (ztaps, zn, zsum) = polyphase_taps(src_depth, z);
+            let mut dst_slice = Image::new(width, height);
+            for y in 0..height {
+                let (ytaps, yn, ysum) = polyphase_taps(first.height, y);
+                for x in 0..width {
+                    let (xtaps, xn, xsum) = polyphase_taps(first.width, x);
+                    let total_weight = u128::from(xsum) * u128::from(ysum) * u128::from(zsum);
+                    dst_slice.pixels[x as usize + y as usize * width as usize] =
+                        filter_samples(filter, total_weight, |emit| {
+                            for &(sz, wz) in &ztaps[..zn] {
+                                let slice = &slices[sz as usize];
+                                for &(sy, wy) in &ytaps[..yn] {
+                                    let wyz = u128::from(wy) * u128::from(wz);
+                                    for &(sx, wx) in &xtaps[..xn] {
+                                        emit(slice.pixel(sx, sy), u128::from(wx) * wyz);
+                                    }
+                                }
+                            }
+                        });
+                }
+            }
+            out.push(dst_slice);
+        }
+        Ok(out)
+    }
+
     /// The image upside down.
     #[must_use]
     pub fn flipped_y(&self) -> Image {
+        if self.width == 0 || self.height == 0 || self.pixels.is_empty() {
+            return Image {
+                width: self.width,
+                height: self.height,
+                pixels: Vec::new(),
+            };
+        }
         let mut flipped = Image::new(self.width, self.height);
-        for y in 0..self.height {
-            for x in 0..self.width {
-                flipped.pixels[x as usize + (self.height - 1 - y) as usize * self.width as usize] =
-                    self.pixel(x, y);
-            }
+        let row_len = self.width as usize;
+        for y in 0..self.height as usize {
+            let src_start = y * row_len;
+            let dst_start = (self.height as usize - 1 - y) * row_len;
+            flipped.pixels[dst_start..dst_start + row_len]
+                .copy_from_slice(&self.pixels[src_start..src_start + row_len]);
         }
         flipped
     }
@@ -293,6 +643,7 @@ impl Image {
     /// # Errors
     ///
     /// A file of none of those kinds, or a damaged one, with `stb_image`'s reason.
+    #[cfg(feature = "image-io")]
     pub fn from_file_bytes(file: &[u8]) -> Result<Image, LoadError> {
         let loaded = stb_image::load(
             file,
@@ -318,6 +669,7 @@ impl Image {
     ///
     /// The error reading the file; or, for a file of none of those kinds or a damaged one, an error
     /// of the kind `InvalidData` with the [`LoadError`] inside.
+    #[cfg(all(feature = "std", feature = "image-io"))]
     pub fn load(path: impl AsRef<Path>) -> std::io::Result<Image> {
         Image::from_file_bytes(&std::fs::read(path)?)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
@@ -330,8 +682,10 @@ impl Image {
     }
 
     /// The pixels as the writers take them: three bytes each when all are opaque, else four.
+    #[cfg(feature = "image-io")]
     fn for_file(&self) -> Option<(stb_image_write::Channels, Vec<u8>)> {
-        if self.pixels.len() != self.width as usize * self.height as usize {
+        let count = checked_pixel_count(self.width, self.height)?;
+        if count == 0 || self.pixels.len() != count {
             return None;
         }
         Some(if self.is_opaque() {
@@ -347,6 +701,7 @@ impl Image {
 
     /// The image as the writers take it, or None for an image of no pixels or one too large
     /// for the formats.
+    #[cfg(feature = "image-io")]
     fn written(&self, write: impl Fn(&stb_image_write::Image) -> Vec<u8>) -> Option<Vec<u8>> {
         let (channels, bytes) = self.for_file()?;
         let image = stb_image_write::Image::new(&bytes, self.width, self.height, channels).ok()?;
@@ -355,6 +710,7 @@ impl Image {
 
     /// The image as the bytes of a `.png` file, written by [`crate::stb_image_write`]: with
     /// alpha unless every pixel is opaque. None for an image of no pixels.
+    #[cfg(feature = "image-io")]
     #[must_use]
     pub fn to_png(&self) -> Option<Vec<u8>> {
         self.written(|image| stb_image_write::write_png(image, &WriteOptions::default()))
@@ -362,6 +718,7 @@ impl Image {
 
     /// The image as the bytes of a `.bmp` file: 32 bits a pixel with alpha, or 24 when every
     /// pixel is opaque. None for an image of no pixels.
+    #[cfg(feature = "image-io")]
     #[must_use]
     pub fn to_bmp(&self) -> Option<Vec<u8>> {
         self.written(|image| stb_image_write::write_bmp(image, &WriteOptions::default()))
@@ -369,9 +726,11 @@ impl Image {
 
     /// The image as the bytes of a `.jpg` file, at a quality from 1 to 100. The format holds
     /// no alpha, and loses a little of the colour. None for an image of no pixels.
+    #[cfg(feature = "image-io")]
     #[must_use]
     pub fn to_jpg(&self, quality: u8) -> Option<Vec<u8>> {
-        if self.pixels.len() != self.width as usize * self.height as usize {
+        let count = checked_pixel_count(self.width, self.height)?;
+        if count == 0 || self.pixels.len() != count {
             return None;
         }
         let image = stb_image_write::Image::new(
@@ -396,6 +755,7 @@ impl Image {
     ///
     /// Any other ending, and an image of no pixels, as an error of the kind `InvalidInput`; and the
     /// error writing the file.
+    #[cfg(all(feature = "std", feature = "image-io"))]
     pub fn save(&self, path: impl AsRef<Path>) -> std::io::Result<()> {
         let path = path.as_ref();
         let extension = path
@@ -434,13 +794,33 @@ pub struct HdrImage {
 
 impl HdrImage {
     /// An image of this size, black.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `width * height` overflows `usize`.
     #[must_use]
     pub fn new(width: u32, height: u32) -> HdrImage {
+        let len = checked_pixel_count(width, height).expect("image dimensions overflow usize");
         HdrImage {
             width,
             height,
-            pixels: vec![[0; 3]; width as usize * height as usize],
+            pixels: vec![[0; 3]; len],
         }
+    }
+
+    /// Fallible counterpart to [`HdrImage::new`]: returns `None` if `width * height` overflows
+    /// `usize` or cannot be allocated.
+    #[must_use]
+    pub fn try_new(width: u32, height: u32) -> Option<HdrImage> {
+        let len = checked_pixel_count(width, height)?;
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(len).ok()?;
+        pixels.resize(len, [0; 3]);
+        Some(HdrImage {
+            width,
+            height,
+            pixels,
+        })
     }
 
     /// An image from floats, three to a pixel (red, green, blue). Each is brought into what an
@@ -448,7 +828,8 @@ impl HdrImage {
     /// half (65504) becomes it. None when there are not `width * height * 3` of them.
     #[must_use]
     pub fn from_rgb_f32(width: u32, height: u32, values: &[f32]) -> Option<HdrImage> {
-        if values.len() != width as usize * height as usize * 3 {
+        let value_len = checked_pixel_count(width, height)?.checked_mul(3)?;
+        if values.len() != value_len {
             return None;
         }
         let half = |value: f32| {
@@ -475,7 +856,8 @@ impl HdrImage {
     /// becomes it, and not-a-number 0. None when there are not `width * height * 3` of them.
     #[must_use]
     pub fn from_rgb_f32_signed(width: u32, height: u32, values: &[f32]) -> Option<HdrImage> {
-        if values.len() != width as usize * height as usize * 3 {
+        let value_len = checked_pixel_count(width, height)?.checked_mul(3)?;
+        if values.len() != value_len {
             return None;
         }
         let half = |value: f32| {
@@ -508,6 +890,7 @@ impl HdrImage {
     }
 
     /// The red, green and blue of a `.exr` file as floats, read by [`crate::tinyexr`].
+    #[cfg(feature = "exr")]
     fn exr_floats(file: &[u8]) -> Result<(u32, u32, Vec<f32>), ExrError> {
         let image = tinyexr::load_rgba(file)?;
         Ok((
@@ -531,6 +914,7 @@ impl HdrImage {
     /// # Errors
     ///
     /// A file that is not a `.exr` one, or is damaged, with tinyexr's code and message.
+    #[cfg(feature = "exr")]
     pub fn from_file_bytes(file: &[u8]) -> Result<HdrImage, ExrError> {
         let (width, height, floats) = HdrImage::exr_floats(file)?;
         Ok(HdrImage::from_rgb_f32(width, height, &floats).unwrap_or_default())
@@ -542,6 +926,7 @@ impl HdrImage {
     /// # Errors
     ///
     /// As [`HdrImage::from_file_bytes`].
+    #[cfg(feature = "exr")]
     pub fn from_file_bytes_signed(file: &[u8]) -> Result<HdrImage, ExrError> {
         let (width, height, floats) = HdrImage::exr_floats(file)?;
         Ok(HdrImage::from_rgb_f32_signed(width, height, &floats).unwrap_or_default())
@@ -553,6 +938,7 @@ impl HdrImage {
     /// # Errors
     ///
     /// A file that is not a Radiance `.hdr` one, or is damaged, with `stb_image`'s reason.
+    #[cfg(feature = "image-io")]
     pub fn from_hdr_bytes(file: &[u8]) -> Result<HdrImage, LoadError> {
         let rgb = Some(stb_image::Channels::Rgb);
         let loaded = stb_image::load_f32(file, rgb, &LoadOptions::default())?;
@@ -565,14 +951,26 @@ impl HdrImage {
     ///
     /// The error reading the file; or, for a file that is neither or a damaged one, an error of the
     /// kind `InvalidData` with the [`ExrError`] or [`LoadError`] inside.
+    #[cfg(all(feature = "std", any(feature = "exr", feature = "image-io")))]
     pub fn load(path: impl AsRef<Path>) -> std::io::Result<HdrImage> {
         let file = std::fs::read(path)?;
+        #[cfg(feature = "image-io")]
         if stb_image::is_hdr(&file) {
             return HdrImage::from_hdr_bytes(&file)
                 .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error));
         }
-        HdrImage::from_file_bytes(&file)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+        #[cfg(feature = "exr")]
+        {
+            HdrImage::from_file_bytes(&file)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+        }
+        #[cfg(not(feature = "exr"))]
+        {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "not a Radiance .hdr file, and the exr feature is disabled",
+            ))
+        }
     }
 
     /// Reads a `.exr` file from disk, with what is below zero kept
@@ -582,28 +980,41 @@ impl HdrImage {
     /// # Errors
     ///
     /// As [`HdrImage::load`].
+    #[cfg(all(feature = "std", any(feature = "exr", feature = "image-io")))]
     pub fn load_signed(path: impl AsRef<Path>) -> std::io::Result<HdrImage> {
         let file = std::fs::read(path)?;
+        #[cfg(feature = "image-io")]
         if stb_image::is_hdr(&file) {
             return HdrImage::from_hdr_bytes(&file)
                 .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error));
         }
-        HdrImage::from_file_bytes_signed(&file)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+        #[cfg(feature = "exr")]
+        {
+            HdrImage::from_file_bytes_signed(&file)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+        }
+        #[cfg(not(feature = "exr"))]
+        {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "not a Radiance .hdr file, and the exr feature is disabled",
+            ))
+        }
     }
 
     /// The image as the bytes of a `.exr` file, written by [`crate::tinyexr`]: channels `B`,
     /// `G` and `R` of halves, as the pixels are, in scanlines, compressed with ZIP (which
     /// loses nothing), or not at all when the image is less than sixteen pixels each way, as
     /// tinyexr's `SaveEXR` chooses. None for an image of no pixels.
+    #[cfg(feature = "exr")]
     #[must_use]
     pub fn to_exr(&self) -> Option<Vec<u8>> {
         let (width, height) = (
             i32::try_from(self.width).ok()?,
             i32::try_from(self.height).ok()?,
         );
-        if self.pixels.is_empty() || self.pixels.len() != self.width as usize * self.height as usize
-        {
+        let count = checked_pixel_count(self.width, self.height)?;
+        if count == 0 || self.pixels.len() != count {
             return None;
         }
         let channel =
@@ -644,6 +1055,7 @@ impl HdrImage {
     ///
     /// A name with any other ending, and an image of no pixels, as an error of the kind
     /// `InvalidInput`; and the error writing the file.
+    #[cfg(all(feature = "std", feature = "exr"))]
     pub fn save(&self, path: impl AsRef<Path>) -> std::io::Result<()> {
         let path = path.as_ref();
         if !path
@@ -662,32 +1074,52 @@ impl HdrImage {
         std::fs::write(path, file)
     }
 
-    /// The pixel at a place.
+    /// The pixel at `(x, y)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `x >= self.width` or `y >= self.height`, or if `self.pixels` is shorter than
+    /// `width * height`.
     #[must_use]
     pub fn pixel(&self, x: u32, y: u32) -> RgbHalf {
+        assert!(
+            x < self.width && y < self.height,
+            "pixel ({x}, {y}) out of bounds for {}x{} HDR image",
+            self.width,
+            self.height
+        );
         self.pixels[x as usize + y as usize * self.width as usize]
     }
 
     /// The 4x4 block at a place counted in blocks; past the right and bottom edges the last
-    /// column and row are repeated.
+    /// column and row are repeated (`[[0; 3]; 16]` for an empty image).
     #[must_use]
     pub fn get_block(&self, bx: u32, by: u32) -> [RgbHalf; 16] {
+        if self.width == 0 || self.height == 0 || self.pixels.is_empty() {
+            return [[0u16; 3]; 16];
+        }
         let mut block = [[0u16; 3]; 16];
+        let base_x = bx.saturating_mul(4);
+        let base_y = by.saturating_mul(4);
         for y in 0..4 {
             for x in 0..4 {
                 block[(y * 4 + x) as usize] = self.pixel(
-                    (bx * 4 + x).min(self.width - 1),
-                    (by * 4 + y).min(self.height - 1),
+                    base_x.saturating_add(x).min(self.width - 1),
+                    base_y.saturating_add(y).min(self.height - 1),
                 );
             }
         }
         block
     }
 
-    /// The image at half the size each way (rounded down, but never to nothing), each pixel the
-    /// average of the two by two it covers, worked out in floats: the next mip level.
+    /// The image at half the size each way (rounded down, but never to nothing unless the image
+    /// itself is empty), each pixel the average of the two by two it covers, worked out in
+    /// floats: the next mip level.
     #[must_use]
     pub fn half(&self) -> HdrImage {
+        if self.width == 0 || self.height == 0 || self.pixels.is_empty() {
+            return HdrImage::default();
+        }
         let (width, height) = ((self.width / 2).max(1), (self.height / 2).max(1));
         let mut half = HdrImage::new(width, height);
         for y in 0..height {
@@ -726,7 +1158,8 @@ impl HdrImage {
     /// When the two are not of one size.
     pub fn half_with(&self, behind: &HdrImage) -> Result<HdrImage, SizeMismatch> {
         SizeMismatch::check((self.width, self.height), (behind.width, behind.height))?;
-        if self.width == 0 || self.height == 0 {
+        if self.width == 0 || self.height == 0 || self.pixels.is_empty() || behind.pixels.is_empty()
+        {
             return Ok(HdrImage::default());
         }
         let (width, height) = ((self.width / 2).max(1), (self.height / 2).max(1));
@@ -785,6 +1218,7 @@ impl HdrImage {
 mod tests {
     use super::*;
 
+    #[cfg(all(feature = "std", feature = "image-io"))]
     #[test]
     fn images_go_to_files_and_come_back() {
         let mut image = Image::new(13, 9);
@@ -889,6 +1323,7 @@ mod tests {
         assert_eq!(Image::new(5, 3).half().width, 2);
     }
 
+    #[cfg(all(feature = "std", feature = "exr"))]
     #[test]
     fn hdr_images_are_written_and_read_as_exr() {
         // Small enough to be written as it is, and large enough to be compressed.
@@ -1054,5 +1489,8 @@ mod tests {
         assert_eq!(image.as_rgba8(), [1, 2, 3, 4, 5, 6, 7, 8]);
         assert!(Image::from_rgba8(2, 2, &[0; 8]).is_none());
         assert_eq!(image.flipped_y(), image);
+        let empty = Image::default();
+        assert_eq!(empty.get_clamped(0, 0), [0; 4]);
+        assert_eq!(empty.get_clamped(-3, 5), [0; 4]);
     }
 }
