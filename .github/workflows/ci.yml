@@ -26,11 +26,15 @@ jobs:
         run: cargo fmt --check
       - name: Clippy
         run: cargo clippy --release --all-targets -- -D warnings
+      - name: Check without default features
+        run: cargo test --no-default-features
       - name: Documentation
         run: cargo doc --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
-      - name: Tests
+      - name: Tests (debug and overflow checks)
+        run: cargo test
+      - name: Tests (release)
         run: cargo test --release
 
   # The `nightly-simd` feature builds only with a nightly compiler, whose `std::simd` can
@@ -44,4 +48,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build and test with nightly-simd
         # (+nightly over rust-toolchain.toml's version.)
-        run: cargo +nightly test --release --features nightly-simd --lib bc7e
+        run: |
+          cargo +nightly test --release --features nightly-simd --lib lanes
+          cargo +nightly test --release --features nightly-simd --lib bc7e
+          cargo +nightly test --release --features nightly-simd --test bc7e_golden --test rdo_golden
