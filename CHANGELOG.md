@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.8.0
+
+- **Signed `BC4_SNORM` & `BC5_SNORM`, BC1 punchthrough alpha, HDR BC6H RDO and `MipFilter`.**
+  Added signed `BC4S` and `BC5S` encoding and decoding across `rgbcx`, `Texture`, `.dds`
+  (FourCC `BC4S`/`BC5S` and DXGI `81`/`84`), `.ktx` and `.ktx2`; BC1 3-colour + transparent
+  punchthrough alpha (`encode_bc1_alpha`); rate-distortion optimisation for unsigned and
+  signed BC6H HDR textures (`ert::reduce_entropy_hdr`, `texture::compress_hdr_rdo`,
+  `compress_hdr_with_mips_rdo`) plus thorough unsigned BC6H (`compress_hdr_thorough`);
+  `MipFilter` (`Box`, `SrgbLinear`, `AlphaWeighted`, XYZ-renormalising `NormalMap`, and
+  odd-dimension polyphase downsampling); and streaming `std::io::{Read, Write}` DDS and
+  KTX1/KTX2 readers and writers.
+
+- **Modular Cargo features and updated `_nrp` 0.3 / 0.4 crates.** Added granular Cargo
+  features (`std`, `image-io`, `exr`, `zstd`, `zlib`, `dds`, `ktx`) so `--no-default-features`
+  builds the pure `#![no_std]` + `alloc` BC1–BC7 codecs with zero external dependencies, and
+  updated `miniz_nrp`, `stb_image_nrp`, `stb_image_write_nrp` and `zstd_nrp` to `0.3` and
+  `tinyexr_nrp` to `0.4`.
+
+- **Zero-allocation encoder init, wider parallelism and hardened containers.** Backed `Rgbcx`,
+  `Bc7e` and `Bc7Enc` lookup tables with `&'static OnceLock` (making encoder handles `Copy`),
+  wired `lanes` into `bc7e` Mode 6 16-texel fitting, added symmetric batch `*_blocks[_on]`
+  APIs across all codecs, parallelised cubemap/array layers and KTX2 mip supercompression,
+  skipped unused pre-RDO clones, and hardened BC6H (`-0.0`/`NaN`/`±Inf`), RDO/ERT, parallel
+  worker spawning, `0×0` mip generation, and `.dds`/`.ktx`/`.ktx2` parsers
+  (`MAX_TEXTURE_BYTES` and `read_with_limit`).
+
+- Output under existing formats and default settings is unchanged, checked against bc7enc_rdo,
+  bc7e.ispc, bcdec, Intel's ISPC Texture Compressor and DirectXTex's BC6H encoder.
+
 ## 0.7.0
 
 - **Breaking: `RdoBcEncoder::encode` returns a `Result`.** It gives an `EncodeError`
