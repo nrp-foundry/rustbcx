@@ -404,7 +404,7 @@ fn unpack_bc7_mode4_5(mode: u32, data_chunks: &[u64; 2], pixels: &mut [ColorRgba
     };
 
     if index_mode {
-        std::mem::swap(&mut rgb_weights_chunk, &mut a_weights_chunk);
+        core::mem::swap(&mut rgb_weights_chunk, &mut a_weights_chunk);
     }
 
     let mut weights = [0usize; 16];
@@ -540,14 +540,14 @@ pub fn unpack_blocks_on(
     pixels: &mut [[ColorRgba; 16]],
 ) -> Result<bool, crate::LengthMismatch> {
     crate::LengthMismatch::check(blocks.len(), pixels.len())?;
-    let all_ok = std::sync::atomic::AtomicBool::new(true);
+    let all_ok = core::sync::atomic::AtomicBool::new(true);
     crate::parallel::for_each_run(pixels, blocks, threads, |pixels, blocks| {
         let mut chunk_ok = true;
         for (pixel_block, block) in pixels.iter_mut().zip(blocks) {
             chunk_ok &= unpack_bc7(block, pixel_block);
         }
         if !chunk_ok {
-            all_ok.store(false, std::sync::atomic::Ordering::Relaxed);
+            all_ok.store(false, core::sync::atomic::Ordering::Relaxed);
         }
     });
     Ok(all_ok.into_inner())

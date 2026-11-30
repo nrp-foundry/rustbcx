@@ -72,7 +72,7 @@ The crate depends on ports of the following, each a crate of its own, offered un
 original's licence with the original's notices: miniz (miniz_nrp), Zstandard (zstd_nrp),
 stb_image.h and stb_image_write.h of stb (stb_image_nrp, stb_image_write_nrp), tinyexr
 (tinyexr_nrp), with OpenEXR's DWAA and DWAB (openexr_nrp), the zfp library's block coder
-(zfp_nrp) and libdeflate (libdeflate_nrp); see https://github.com/OctoKeights. They are not
+(zfp_nrp) and libdeflate (libdeflate_nrp); see https://github.com/nrp-foundry. They are not
 part of this crate.
 
 What is around the ports is the crate's own: mip levels, the HDR image and the reading and

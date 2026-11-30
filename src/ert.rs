@@ -83,9 +83,9 @@ impl ReduceEntropyParams {
     }
 }
 
-impl std::fmt::Display for ReduceEntropyParams {
+impl core::fmt::Display for ReduceEntropyParams {
     /// What the C++'s `print` prints.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         writeln!(f, "lambda: {:.6}", self.lambda)?;
         writeln!(f, "Lookback window size: {}", self.lookback_window_size)?;
         writeln!(
@@ -201,11 +201,11 @@ impl TrackedStat {
     fn std_dev(&self) -> f32 {
         if self.num != 0 {
             // (Unsigned 64-bit arithmetic, as in the C++.)
-            ((u64::from(self.num)
-                .wrapping_mul(self.total2)
-                .wrapping_sub(self.total.wrapping_mul(self.total))) as f32)
-                .sqrt()
-                / self.num as f32
+            crate::fmath::sqrtf(
+                (u64::from(self.num)
+                    .wrapping_mul(self.total2)
+                    .wrapping_sub(self.total.wrapping_mul(self.total))) as f32,
+            ) / self.num as f32
         } else {
             0.0
         }
@@ -1053,7 +1053,7 @@ fn compute_mapped_hdr_std_dev(mapped: &[[f32; 3]]) -> f32 {
             sum2 += v * v;
         }
         let var = (n * sum2 - sum * sum).max(0.0);
-        let std = (var.sqrt() / n) as f32;
+        let std = (crate::fmath::sqrt(var) / n) as f32;
         if max_std < std {
             max_std = std;
         }

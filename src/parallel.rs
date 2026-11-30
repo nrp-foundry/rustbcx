@@ -1,6 +1,8 @@
 //! Work shared out among threads, with the standard library only. (The crate's own: `bc7enc_rdo`
 //! uses OpenMP.)
 
+#[cfg(not(feature = "std"))]
+use alloc::vec::Vec;
 #[cfg(feature = "std")]
 use std::sync::Mutex;
 

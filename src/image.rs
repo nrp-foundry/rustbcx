@@ -2,6 +2,9 @@
 //! the first to and from `.png`, `.bmp` and `.jpg` files and the second to and from `.exr`
 //! files.
 
+#[cfg(feature = "exr")]
+use alloc::string::ToString;
+use alloc::{vec, vec::Vec};
 #[cfg(all(feature = "std", any(feature = "image-io", feature = "exr")))]
 use std::path::Path;
 
@@ -47,20 +50,37 @@ pub enum MipFilter {
     NormalMap,
 }
 
-fn srgb_tables() -> &'static ([f32; 256], [f32; 255]) {
-    static TABLES: std::sync::OnceLock<([f32; 256], [f32; 255])> = std::sync::OnceLock::new();
-    TABLES.get_or_init(|| {
-        let to_lin = |s: f64| -> f32 {
-            if s <= 0.04045 {
-                (s / 12.92) as f32
-            } else {
-                ((s + 0.055) / 1.055).powf(2.4) as f32
-            }
+const fn build_srgb_tables() -> ([f32; 256], [f32; 255]) {
+    let mut decode = [0.0f32; 256];
+    let mut midpoints = [0.0f32; 255];
+    let mut i = 0usize;
+    while i < 256 {
+        let s = (i as f64) / 255.0;
+        decode[i] = if s <= 0.04045 {
+            (s / 12.92) as f32
+        } else {
+            crate::fmath::powf64_pos((s + 0.055) / 1.055, 2.4) as f32
         };
-        let decode = std::array::from_fn(|i| to_lin(i as f64 / 255.0));
-        let midpoints = std::array::from_fn(|i| to_lin((i as f64 + 0.5) / 255.0));
-        (decode, midpoints)
-    })
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < 255 {
+        let s = (j as f64 + 0.5) / 255.0;
+        midpoints[j] = if s <= 0.04045 {
+            (s / 12.92) as f32
+        } else {
+            crate::fmath::powf64_pos((s + 0.055) / 1.055, 2.4) as f32
+        };
+        j += 1;
+    }
+    (decode, midpoints)
+}
+
+static SRGB_TABLES: ([f32; 256], [f32; 255]) = build_srgb_tables();
+
+#[inline]
+fn srgb_tables() -> &'static ([f32; 256], [f32; 255]) {
+    &SRGB_TABLES
 }
 
 /// 1D polyphase box filter taps `(src_index, weight)` for downsampling `src_len` (`>= 1`) into
@@ -100,7 +120,7 @@ fn filter_samples(
                 }
             });
             let half = total_weight / 2;
-            std::array::from_fn(|c| ((acc[c] + half) / total_weight) as u8)
+            core::array::from_fn(|c| ((acc[c] + half) / total_weight) as u8)
         }
         MipFilter::SrgbLinear => {
             let (decode, midpoints) = srgb_tables();
@@ -166,7 +186,7 @@ fn filter_samples(
             });
             let len_sq = vec3[0] * vec3[0] + vec3[1] * vec3[1] + vec3[2] * vec3[2];
             let unit = if len_sq > 1e-20 {
-                let inv = 1.0 / len_sq.sqrt();
+                let inv = 1.0 / crate::fmath::sqrt(len_sq);
                 [vec3[0] * inv, vec3[1] * inv, vec3[2] * inv]
             } else {
                 [0.0, 0.0, 1.0]
@@ -180,6 +200,18 @@ fn filter_samples(
             ]
         }
     }
+}
+
+/// Mipmap generation options for [`Image::generate_mips_with_options`] and
+/// [`crate::texture::compress_with_mip_options`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MipOptions {
+    /// Downsampling filter applied at each mip step.
+    pub filter: MipFilter,
+    /// Optional alpha-test cutoff in `[0.0, 1.0]`. When `Some(cutoff)`, each generated mip level
+    /// scales its alpha channel with [`Image::scale_alpha_to_coverage`] to preserve mip 0's
+    /// alpha-test coverage.
+    pub alpha_cutoff: Option<f32>,
 }
 
 /// Two images, or the slices of a volume, that have to be of one size and are not.
@@ -201,8 +233,8 @@ impl SizeMismatch {
     }
 }
 
-impl std::fmt::Display for SizeMismatch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for SizeMismatch {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
             "an image of {} by {} with one of {} by {}",
@@ -211,7 +243,7 @@ impl std::fmt::Display for SizeMismatch {
     }
 }
 
-impl std::error::Error for SizeMismatch {}
+impl core::error::Error for SizeMismatch {}
 
 /// An image: `width * height` pixels in rows from the top, each red, green, blue, alpha.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -614,6 +646,94 @@ impl Image {
         Ok(out)
     }
 
+    /// Fraction of texels (`[0.0, 1.0]`) whose normalized alpha `alpha / 255.0` passes the
+    /// alpha-test threshold `>= cutoff`. Returns `0.0` for an empty image.
+    #[must_use]
+    pub fn alpha_coverage(&self, cutoff: f32) -> f32 {
+        if self.pixels.is_empty() {
+            return 0.0;
+        }
+        let passing = self
+            .pixels
+            .iter()
+            .filter(|px| f32::from(px[3]) * (1.0 / 255.0) >= cutoff)
+            .count();
+        passing as f32 / self.pixels.len() as f32
+    }
+
+    /// Scales every texel's alpha channel using a 24-iteration binary search so that
+    /// `self.alpha_coverage(cutoff)` matches `target_coverage` as closely as 8-bit quantization
+    /// allows, clamping resulting alphas to `0..=255`.
+    pub fn scale_alpha_to_coverage(&mut self, target_coverage: f32, cutoff: f32) {
+        if self.pixels.is_empty() {
+            return;
+        }
+        let target = target_coverage.clamp(0.0, 1.0);
+        let current = self.alpha_coverage(cutoff);
+        if (current - target).abs() <= f32::EPSILON {
+            return;
+        }
+        let total_inv = 1.0 / self.pixels.len() as f32;
+        let quantize =
+            |a: u8, scale: f32| -> u8 { ((f32::from(a) * scale + 0.5).clamp(0.0, 255.0)) as u8 };
+        let coverage_for = |scale: f32| -> f32 {
+            let count = self
+                .pixels
+                .iter()
+                .filter(|px| f32::from(quantize(px[3], scale)) * (1.0 / 255.0) >= cutoff)
+                .count();
+            count as f32 * total_inv
+        };
+
+        let mut lo = 0.0f32;
+        let mut hi = 256.0f32;
+        let mut best_scale = 1.0f32;
+        let mut best_diff = (current - target).abs();
+
+        for _ in 0..24 {
+            let mid = 0.5 * (lo + hi);
+            let cov = coverage_for(mid);
+            let diff = (cov - target).abs();
+            if diff < best_diff {
+                best_diff = diff;
+                best_scale = mid;
+            }
+            if cov < target {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+
+        for px in &mut self.pixels {
+            px[3] = quantize(px[3], best_scale);
+        }
+    }
+
+    /// Generates the full mipmap chain starting with `self.clone()` down to `1×1` using
+    /// `options.filter`, optionally scaling each mip's alpha channel to preserve mip 0's
+    /// alpha-test coverage at `options.alpha_cutoff`. Returns an empty vector if `self` is empty.
+    #[must_use]
+    pub fn generate_mips_with_options(&self, options: MipOptions) -> Vec<Image> {
+        if self.width == 0 || self.height == 0 || self.pixels.is_empty() {
+            return Vec::new();
+        }
+        let target_coverage = options.alpha_cutoff.map(|c| self.alpha_coverage(c));
+        let mut mips = Vec::new();
+        mips.push(self.clone());
+        while let Some(prev) = mips.last() {
+            if prev.width == 1 && prev.height == 1 {
+                break;
+            }
+            let mut next = prev.half_filtered(options.filter);
+            if let (Some(cutoff), Some(target)) = (options.alpha_cutoff, target_coverage) {
+                next.scale_alpha_to_coverage(target, cutoff);
+            }
+            mips.push(next);
+        }
+        mips
+    }
+
     /// The image upside down.
     #[must_use]
     pub fn flipped_y(&self) -> Image {
@@ -644,6 +764,7 @@ impl Image {
     ///
     /// A file of none of those kinds, or a damaged one, with `stb_image`'s reason.
     #[cfg(feature = "image-io")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "image-io")))]
     pub fn from_file_bytes(file: &[u8]) -> Result<Image, LoadError> {
         let loaded = stb_image::load(
             file,
@@ -663,6 +784,37 @@ impl Image {
         })
     }
 
+    /// Decodes an image from encoded file bytes alongside its container-declared
+    /// [`stb_image::ColorSpace`] (for instance PNG `sRGB`/`gAMA` chunks vs linear `.hdr`/`.pnm`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoadError`] if `bytes` is not a supported image format or is corrupt.
+    #[cfg(feature = "image-io")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "image-io")))]
+    pub fn from_bytes_with_color_space(
+        bytes: &[u8],
+    ) -> Result<(Image, stb_image::ColorSpace), LoadError> {
+        let loaded = stb_image::load(
+            bytes,
+            Some(stb_image::Channels::Rgba),
+            &LoadOptions::default(),
+        )?;
+        let cs = loaded.color_space;
+        let image = Image {
+            width: loaded.width,
+            height: loaded.height,
+            pixels: loaded
+                .data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|pixel| [pixel[0], pixel[1], pixel[2], pixel[3]])
+                .collect(),
+        };
+        Ok((image, cs))
+    }
+
     /// Reads an image file from disk, of any kind [`Image::from_file_bytes`] reads.
     ///
     /// # Errors
@@ -670,8 +822,23 @@ impl Image {
     /// The error reading the file; or, for a file of none of those kinds or a damaged one, an error
     /// of the kind `InvalidData` with the [`LoadError`] inside.
     #[cfg(all(feature = "std", feature = "image-io"))]
+    #[cfg_attr(docsrs, doc(cfg(all(feature = "std", feature = "image-io"))))]
     pub fn load(path: impl AsRef<Path>) -> std::io::Result<Image> {
         Image::from_file_bytes(&std::fs::read(path)?)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+    }
+
+    /// Reads an image file from disk alongside its [`stb_image::ColorSpace`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates filesystem errors, or wraps [`LoadError`] in `std::io::ErrorKind::InvalidData`.
+    #[cfg(all(feature = "std", feature = "image-io"))]
+    #[cfg_attr(docsrs, doc(cfg(all(feature = "std", feature = "image-io"))))]
+    pub fn load_with_color_space(
+        path: impl AsRef<Path>,
+    ) -> std::io::Result<(Image, stb_image::ColorSpace)> {
+        Image::from_bytes_with_color_space(&std::fs::read(path)?)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
     }
 
@@ -1460,7 +1627,7 @@ mod tests {
             *pixel = [(i * 17) as u8, (i * 5) as u8, 3, 255];
         }
         assert_eq!(
-            Image::half_volume(std::slice::from_ref(&lone)).unwrap(),
+            Image::half_volume(core::slice::from_ref(&lone)).unwrap(),
             [lone.half()]
         );
         assert_eq!(Image::half_volume(&[]), Ok(Vec::new()));
@@ -1476,7 +1643,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            HdrImage::half_volume(std::slice::from_ref(&lone)).unwrap(),
+            HdrImage::half_volume(core::slice::from_ref(&lone)).unwrap(),
             [lone.half()]
         );
         assert_eq!(HdrImage::half_volume(&[]), Ok(Vec::new()));

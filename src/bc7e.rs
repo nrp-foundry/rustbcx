@@ -32,7 +32,7 @@ use crate::bc7decomp::{
 };
 use crate::fmath;
 use crate::parallel;
-use std::fmt;
+use core::fmt;
 
 use crate::lanes::{F4, I4};
 
@@ -420,7 +420,7 @@ fn vec4f_normalize_in_place(v: &mut Vec4F) {
     let mut s = v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3];
 
     if s != 0.0 {
-        s = 1.0 / s.sqrt();
+        s = 1.0 / fmath::sqrtf(s);
 
         v[0] *= s;
         v[1] *= s;
@@ -494,7 +494,7 @@ struct Bc7eTables {
     /// By component value, the high endpoint's p-bit and the low endpoint's.
     mode_7_optimal_endpoints: [[[EndpointErr; 2]; 2]; 256],
     /// By component value, the high endpoint's p-bit and the low endpoint's.
-    mode_6_optimal_endpoints: Box<[[[EndpointErr; 2]; 2]; 256]>,
+    mode_6_optimal_endpoints: [[[EndpointErr; 2]; 2]; 256],
     /// By component value: the low endpoint, and the high one eight bits up. For 3-bit
     /// selectors.
     mode_4_optimal_endpoints3: [u32; 256],
@@ -523,32 +523,65 @@ impl Default for Bc7e {
     }
 }
 
-/// The endpoints, of `count` steps each, whose colour at `weight` of the way from the low to
-/// the high is nearest `c`; `low` and `high` turn a step into its 8-bit value. An earlier find
-/// is kept unless this one is better: mode 7's table is built that way.
-fn search_endpoints(
-    best: &mut EndpointErr,
-    c: i32,
+/// Updates `best_per_c[0..256]` in a single `count * count` pass over `(l, h)` plus a `256 * 256`
+/// lookup over distinct interpolated values `k`, preserving exact lexicographical `(l, h)` tie
+/// order while remaining `const fn`-compatible for `#![no_std]` builds.
+const fn search_endpoints_all(
+    best_per_c: &mut [EndpointErr; 256],
     count: u32,
     weight: u32,
-    low: impl Fn(u32) -> u32,
-    high: impl Fn(u32) -> u32,
+    low_vals: &[u32; 128],
+    high_vals: &[u32; 128],
 ) {
-    for l in 0..count {
-        let low = low(l);
-
-        for h in 0..count {
-            let high = high(h);
-
-            let k = ((low * (64 - weight) + high * weight + 32) >> 6) as i32;
-
-            let err = (k - c) * (k - c);
-            if (err as u32) < best.error {
-                best.error = err as u32;
-                best.lo = l as u8;
-                best.hi = h as u8;
+    let mut first_step = [u32::MAX; 256];
+    let mut first_lo = [0u8; 256];
+    let mut first_hi = [0u8; 256];
+    let mut l = 0u32;
+    while l < count {
+        let low = low_vals[l as usize];
+        let mut h = 0u32;
+        while h < count {
+            let high = high_vals[h as usize];
+            let k = ((low * (64 - weight) + high * weight + 32) >> 6) as usize;
+            if first_step[k] == u32::MAX {
+                first_step[k] = l * count + h;
+                first_lo[k] = l as u8;
+                first_hi[k] = h as u8;
             }
+            h += 1;
         }
+        l += 1;
+    }
+
+    let mut c = 0usize;
+    while c < 256 {
+        let mut call_err = u32::MAX;
+        let mut call_step = u32::MAX;
+        let mut call_lo = 0u8;
+        let mut call_hi = 0u8;
+        let mut k = 0usize;
+        while k < 256 {
+            let step = first_step[k];
+            if step != u32::MAX {
+                let d = k as i32 - c as i32;
+                let err = (d * d) as u32;
+                if err < call_err || (err == call_err && step < call_step) {
+                    call_err = err;
+                    call_step = step;
+                    call_lo = first_lo[k];
+                    call_hi = first_hi[k];
+                }
+            }
+            k += 1;
+        }
+        if call_err < best_per_c[c].error {
+            best_per_c[c] = EndpointErr {
+                error: call_err,
+                lo: call_lo,
+                hi: call_hi,
+            };
+        }
+        c += 1;
     }
 }
 
@@ -557,161 +590,223 @@ impl Bc7e {
     /// time and shared from then on.
     #[must_use]
     pub fn new() -> Self {
-        static TABLES: std::sync::OnceLock<Bc7eTables> = std::sync::OnceLock::new();
-        Bc7e {
-            tables: TABLES.get_or_init(Bc7e::make_tables),
+        #[cfg(feature = "std")]
+        {
+            static TABLES: std::sync::OnceLock<Bc7eTables> = std::sync::OnceLock::new();
+            Bc7e {
+                tables: TABLES.get_or_init(Bc7e::make_tables),
+            }
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            static TABLES: Bc7eTables = Bc7e::make_tables();
+            Bc7e { tables: &TABLES }
         }
     }
 
     /// Makes the tables.
     // (One pass, step for step as the original's, its state shared throughout.)
     #[allow(clippy::too_many_lines)]
-    fn make_tables() -> Bc7eTables {
-        let empty = EndpointErr::default();
+    const fn make_tables() -> Bc7eTables {
+        let empty = EndpointErr {
+            error: 0,
+            lo: 0,
+            hi: 0,
+        };
         let mut tables = Bc7eTables {
             mode_1_optimal_endpoints: [[empty; 2]; 256],
             mode_7_optimal_endpoints: [[[empty; 2]; 2]; 256],
-            mode_6_optimal_endpoints: Box::new([[[empty; 2]; 2]; 256]),
+            mode_6_optimal_endpoints: [[[empty; 2]; 2]; 256],
             mode_4_optimal_endpoints3: [0; 256],
             mode_4_optimal_endpoints2: [0; 256],
             mode_5_optimal_endpoints: [0; 256],
             mode_0_optimal_endpoints: [[[empty; 2]; 2]; 256],
         };
         let fresh = EndpointErr {
-            error: u32::from(u16::MAX),
+            error: u16::MAX as u32,
             lo: 0,
             hi: 0,
         };
 
         // Mode 0: 444.1
-        for c in 0..256 {
-            for hp in 0..2u32 {
-                for lp in 0..2u32 {
-                    let mut best = fresh;
-                    let expand = |v: u32, p: u32| {
-                        let x = ((v << 1) | p) << 3;
-                        x | (x >> 5)
-                    };
-                    search_endpoints(
-                        &mut best,
-                        c as i32,
-                        16,
-                        WEIGHTS3[MODE_0_OPTIMAL_INDEX as usize],
-                        |l| expand(l, lp),
-                        |h| expand(h, hp),
-                    );
-                    tables.mode_0_optimal_endpoints[c][hp as usize][lp as usize] = best;
+        let mut hp = 0u32;
+        while hp < 2 {
+            let mut lp = 0u32;
+            while lp < 2 {
+                let mut low_vals = [0u32; 128];
+                let mut high_vals = [0u32; 128];
+                let mut v = 0u32;
+                while v < 16 {
+                    let xl = ((v << 1) | lp) << 3;
+                    low_vals[v as usize] = xl | (xl >> 5);
+                    let xh = ((v << 1) | hp) << 3;
+                    high_vals[v as usize] = xh | (xh >> 5);
+                    v += 1;
                 }
+                let mut best = [fresh; 256];
+                search_endpoints_all(
+                    &mut best,
+                    16,
+                    WEIGHTS3[MODE_0_OPTIMAL_INDEX as usize],
+                    &low_vals,
+                    &high_vals,
+                );
+                let mut c = 0usize;
+                while c < 256 {
+                    tables.mode_0_optimal_endpoints[c][hp as usize][lp as usize] = best[c];
+                    c += 1;
+                }
+                lp += 1;
             }
+            hp += 1;
         }
 
         // Mode 1: 666.1
-        for c in 0..256 {
-            for lp in 0..2u32 {
-                let mut best = fresh;
-                let expand = |v: u32| {
-                    let x = ((v << 1) | lp) << 1;
-                    x | (x >> 7)
-                };
-                search_endpoints(
-                    &mut best,
-                    c as i32,
-                    64,
-                    WEIGHTS3[MODE_1_OPTIMAL_INDEX as usize],
-                    expand,
-                    expand,
-                );
-                tables.mode_1_optimal_endpoints[c][lp as usize] = best;
+        let mut lp = 0u32;
+        while lp < 2 {
+            let mut vals = [0u32; 128];
+            let mut v = 0u32;
+            while v < 64 {
+                let x = ((v << 1) | lp) << 1;
+                vals[v as usize] = x | (x >> 7);
+                v += 1;
             }
+            let mut best = [fresh; 256];
+            search_endpoints_all(
+                &mut best,
+                64,
+                WEIGHTS3[MODE_1_OPTIMAL_INDEX as usize],
+                &vals,
+                &vals,
+            );
+            let mut c = 0usize;
+            while c < 256 {
+                tables.mode_1_optimal_endpoints[c][lp as usize] = best[c];
+                c += 1;
+            }
+            lp += 1;
         }
 
         // Mode 6: 777.1 4-bit indices
-        for c in 0..256 {
-            for hp in 0..2u32 {
-                for lp in 0..2u32 {
-                    let mut best = fresh;
-                    search_endpoints(
-                        &mut best,
-                        c as i32,
-                        128,
-                        WEIGHTS4[MODE_6_OPTIMAL_INDEX as usize],
-                        |l| (l << 1) | lp,
-                        |h| (h << 1) | hp,
-                    );
-                    tables.mode_6_optimal_endpoints[c][hp as usize][lp as usize] = best;
+        let mut hp = 0u32;
+        while hp < 2 {
+            let mut lp = 0u32;
+            while lp < 2 {
+                let mut low_vals = [0u32; 128];
+                let mut high_vals = [0u32; 128];
+                let mut v = 0u32;
+                while v < 128 {
+                    low_vals[v as usize] = (v << 1) | lp;
+                    high_vals[v as usize] = (v << 1) | hp;
+                    v += 1;
                 }
+                let mut best = [fresh; 256];
+                search_endpoints_all(
+                    &mut best,
+                    128,
+                    WEIGHTS4[MODE_6_OPTIMAL_INDEX as usize],
+                    &low_vals,
+                    &high_vals,
+                );
+                let mut c = 0usize;
+                while c < 256 {
+                    tables.mode_6_optimal_endpoints[c][hp as usize][lp as usize] = best[c];
+                    c += 1;
+                }
+                lp += 1;
             }
+            hp += 1;
         }
 
         // Mode 5: 777 2-bit indices
-        for c in 0..256 {
-            let mut best = fresh;
-            let expand = |v: u32| {
-                let x = v << 1;
-                x | (x >> 7)
-            };
-            search_endpoints(
-                &mut best,
-                c as i32,
-                128,
-                WEIGHTS2[MODE_5_OPTIMAL_INDEX as usize],
-                expand,
-                expand,
-            );
-            tables.mode_5_optimal_endpoints[c] = u32::from(best.lo) | (u32::from(best.hi) << 8);
+        let mut m5_vals = [0u32; 128];
+        let mut v = 0u32;
+        while v < 128 {
+            let x = v << 1;
+            m5_vals[v as usize] = x | (x >> 7);
+            v += 1;
+        }
+        let mut best_m5 = [fresh; 256];
+        search_endpoints_all(
+            &mut best_m5,
+            128,
+            WEIGHTS2[MODE_5_OPTIMAL_INDEX as usize],
+            &m5_vals,
+            &m5_vals,
+        );
+        let mut c = 0usize;
+        while c < 256 {
+            tables.mode_5_optimal_endpoints[c] =
+                (best_m5[c].lo as u32) | ((best_m5[c].hi as u32) << 8);
+            c += 1;
         }
 
         // Mode 4: 555 3-bit indices, then 2-bit indices
-        for c in 0..256 {
-            let expand = |v: u32| {
-                let x = v << 3;
-                x | (x >> 5)
-            };
-            let mut best = fresh;
-            search_endpoints(
-                &mut best,
-                c as i32,
-                32,
-                WEIGHTS3[MODE_4_OPTIMAL_INDEX3 as usize],
-                expand,
-                expand,
-            );
-            tables.mode_4_optimal_endpoints3[c] = u32::from(best.lo) | (u32::from(best.hi) << 8);
-
-            let mut best = fresh;
-            search_endpoints(
-                &mut best,
-                c as i32,
-                32,
-                WEIGHTS2[MODE_4_OPTIMAL_INDEX2 as usize],
-                expand,
-                expand,
-            );
-            tables.mode_4_optimal_endpoints2[c] = u32::from(best.lo) | (u32::from(best.hi) << 8);
+        let mut m4_vals = [0u32; 128];
+        let mut v = 0u32;
+        while v < 32 {
+            let x = v << 3;
+            m4_vals[v as usize] = x | (x >> 5);
+            v += 1;
+        }
+        let mut best_m4_3 = [fresh; 256];
+        search_endpoints_all(
+            &mut best_m4_3,
+            32,
+            WEIGHTS3[MODE_4_OPTIMAL_INDEX3 as usize],
+            &m4_vals,
+            &m4_vals,
+        );
+        let mut best_m4_2 = [fresh; 256];
+        search_endpoints_all(
+            &mut best_m4_2,
+            32,
+            WEIGHTS2[MODE_4_OPTIMAL_INDEX2 as usize],
+            &m4_vals,
+            &m4_vals,
+        );
+        let mut c = 0usize;
+        while c < 256 {
+            tables.mode_4_optimal_endpoints3[c] =
+                (best_m4_3[c].lo as u32) | ((best_m4_3[c].hi as u32) << 8);
+            tables.mode_4_optimal_endpoints2[c] =
+                (best_m4_2[c].lo as u32) | ((best_m4_2[c].hi as u32) << 8);
+            c += 1;
         }
 
         // Mode 7: 555.1 2-bit indices
-        for c in 0..256 {
-            // (One best for all four pairs of p-bits, as the original has it: a later pair
-            // holds an earlier pair's endpoints unless its own are better.)
-            let mut best = fresh;
-            for hp in 0..2u32 {
-                for lp in 0..2u32 {
-                    let expand = |v: u32, p: u32| {
-                        let x = ((v << 1) | p) << 2;
-                        x | (x >> 6)
-                    };
-                    search_endpoints(
-                        &mut best,
-                        c as i32,
-                        32,
-                        WEIGHTS2[MODE_7_OPTIMAL_INDEX as usize],
-                        |l| expand(l, lp),
-                        |h| expand(h, hp),
-                    );
-                    tables.mode_7_optimal_endpoints[c][hp as usize][lp as usize] = best;
+        // (One best for all four pairs of p-bits, as the original has it: a later pair holds an
+        // earlier pair's endpoints unless its own are better.)
+        let mut best_m7 = [fresh; 256];
+        let mut hp = 0u32;
+        while hp < 2 {
+            let mut lp = 0u32;
+            while lp < 2 {
+                let mut low_vals = [0u32; 128];
+                let mut high_vals = [0u32; 128];
+                let mut v = 0u32;
+                while v < 32 {
+                    let xl = ((v << 1) | lp) << 2;
+                    low_vals[v as usize] = xl | (xl >> 6);
+                    let xh = ((v << 1) | hp) << 2;
+                    high_vals[v as usize] = xh | (xh >> 6);
+                    v += 1;
                 }
+                search_endpoints_all(
+                    &mut best_m7,
+                    32,
+                    WEIGHTS2[MODE_7_OPTIMAL_INDEX as usize],
+                    &low_vals,
+                    &high_vals,
+                );
+                let mut c = 0usize;
+                while c < 256 {
+                    tables.mode_7_optimal_endpoints[c][hp as usize][lp as usize] = best_m7[c];
+                    c += 1;
+                }
+                lp += 1;
             }
+            hp += 1;
         }
 
         tables
@@ -1444,7 +1539,7 @@ fn evaluate_solution_with(
     // The pixels four at a time, for the loops that take them so: one component of the four
     // from `chunk * 4` on as floats, with zeros past the last pixel.
     let lane = |c: usize, chunk: usize| {
-        F4::from_array(std::array::from_fn(|l| {
+        F4::from_array(core::array::from_fn(|l| {
             pixels
                 .get(chunk * 4 + l)
                 .map_or(0.0, |pixel| pixel[c] as f32)
@@ -1750,11 +1845,11 @@ fn evaluate_solution_with(
                         );
 
                         let (mut best_err, mut best_sel) =
-                            best_of_four_lanes(std::array::from_fn(|k| {
+                            best_of_four_lanes(core::array::from_fn(|k| {
                                 lanes_err_rgba(&weighted_colors[k], pr, pg, pb, pa)
                             }));
 
-                        let errs: [F4; 4] = std::array::from_fn(|k| {
+                        let errs: [F4; 4] = core::array::from_fn(|k| {
                             lanes_err_rgba(&weighted_colors[4 + k], pr, pg, pb, pa)
                         });
                         best_err = best_err
@@ -1778,11 +1873,12 @@ fn evaluate_solution_with(
                         let pb = pixels[i][2] as f32;
                         let pa = pixels[i][3] as f32;
 
-                        let (mut best_err, mut best_sel) = best_of_four(std::array::from_fn(|k| {
-                            err_rgba(&weighted_colors[k], pr, pg, pb, pa)
-                        }));
+                        let (mut best_err, mut best_sel) =
+                            best_of_four(core::array::from_fn(|k| {
+                                err_rgba(&weighted_colors[k], pr, pg, pb, pa)
+                            }));
 
-                        let errs: [f32; 4] = std::array::from_fn(|k| {
+                        let errs: [f32; 4] = core::array::from_fn(|k| {
                             err_rgba(&weighted_colors[4 + k], pr, pg, pb, pa)
                         });
                         best_err = minimumf(
@@ -1811,7 +1907,7 @@ fn evaluate_solution_with(
                             lane(3, chunk),
                         );
 
-                        let (best_err, best_sel) = best_of_four_lanes(std::array::from_fn(|k| {
+                        let (best_err, best_sel) = best_of_four_lanes(core::array::from_fn(|k| {
                             lanes_err_rgba(&weighted_colors[k], pr, pg, pb, pa)
                         }));
 
@@ -1829,7 +1925,7 @@ fn evaluate_solution_with(
                         let pb = pixels[i][2] as f32;
                         let pa = pixels[i][3] as f32;
 
-                        let (best_err, best_sel) = best_of_four(std::array::from_fn(|k| {
+                        let (best_err, best_sel) = best_of_four(core::array::from_fn(|k| {
                             err_rgba(&weighted_colors[k], pr, pg, pb, pa)
                         }));
 
@@ -1933,11 +2029,11 @@ fn evaluate_solution_with(
                         let (pr, pg, pb) = (lane(0, chunk), lane(1, chunk), lane(2, chunk));
 
                         let (mut best_err, mut best_sel) =
-                            best_of_four_lanes(std::array::from_fn(|k| {
+                            best_of_four_lanes(core::array::from_fn(|k| {
                                 lanes_err_rgb(&weighted_colors[k], pr, pg, pb)
                             }));
 
-                        let errs: [F4; 4] = std::array::from_fn(|k| {
+                        let errs: [F4; 4] = core::array::from_fn(|k| {
                             lanes_err_rgb(&weighted_colors[4 + k], pr, pg, pb)
                         });
                         best_err = best_err
@@ -1960,12 +2056,13 @@ fn evaluate_solution_with(
                         let pg = pixels[i][1] as f32;
                         let pb = pixels[i][2] as f32;
 
-                        let (mut best_err, mut best_sel) = best_of_four(std::array::from_fn(|k| {
-                            err_rgb(&weighted_colors[k], pr, pg, pb)
-                        }));
+                        let (mut best_err, mut best_sel) =
+                            best_of_four(core::array::from_fn(|k| {
+                                err_rgb(&weighted_colors[k], pr, pg, pb)
+                            }));
 
                         let errs: [f32; 4] =
-                            std::array::from_fn(|k| err_rgb(&weighted_colors[4 + k], pr, pg, pb));
+                            core::array::from_fn(|k| err_rgb(&weighted_colors[4 + k], pr, pg, pb));
                         best_err = minimumf(
                             best_err,
                             minimumf(minimumf(minimumf(errs[0], errs[1]), errs[2]), errs[3]),
@@ -1987,7 +2084,7 @@ fn evaluate_solution_with(
                     for chunk in 0..chunks {
                         let (pr, pg, pb) = (lane(0, chunk), lane(1, chunk), lane(2, chunk));
 
-                        let (best_err, best_sel) = best_of_four_lanes(std::array::from_fn(|k| {
+                        let (best_err, best_sel) = best_of_four_lanes(core::array::from_fn(|k| {
                             lanes_err_rgb(&weighted_colors[k], pr, pg, pb)
                         }));
 
@@ -2004,7 +2101,7 @@ fn evaluate_solution_with(
                         let pg = pixels[i][1] as f32;
                         let pb = pixels[i][2] as f32;
 
-                        let (best_err, best_sel) = best_of_four(std::array::from_fn(|k| {
+                        let (best_err, best_sel) = best_of_four(core::array::from_fn(|k| {
                             err_rgb(&weighted_colors[k], pr, pg, pb)
                         }));
 
@@ -2455,7 +2552,7 @@ impl Bc7e {
             if len < 1e-10f32 {
                 axis = [0.0; 4];
             } else {
-                len = 1.0 / len.sqrt();
+                len = 1.0 / fmath::sqrtf(len);
                 vfr *= len;
                 vfg *= len;
                 vfb *= len;
@@ -2502,7 +2599,7 @@ impl Bc7e {
         let white_vec = [1.0f32; 4];
 
         if vec4f_dot(&min_color, &white_vec) > vec4f_dot(&max_color, &white_vec) {
-            std::mem::swap(&mut min_color, &mut max_color);
+            core::mem::swap(&mut min_color, &mut max_color);
         }
 
         if find_optimal_solution(
@@ -3232,10 +3329,10 @@ fn encode_bc7_block(block: &mut [u8; 16], results: &OptimizationResults) {
 
             if get_bc7_mode_has_seperate_alpha_selectors(best_mode) {
                 for q in 0..3 {
-                    std::mem::swap(&mut low[k][q], &mut high[k][q]);
+                    core::mem::swap(&mut low[k][q], &mut high[k][q]);
                 }
             } else {
-                std::mem::swap(&mut low[k], &mut high[k]);
+                core::mem::swap(&mut low[k], &mut high[k]);
             }
 
             if MODE_HAS_SHARED_P_BITS[best_mode as usize] == 0 {
@@ -3255,7 +3352,7 @@ fn encode_bc7_block(block: &mut [u8; 16], results: &OptimizationResults) {
                     }
                 }
 
-                std::mem::swap(&mut low[k][3], &mut high[k][3]);
+                core::mem::swap(&mut low[k][3], &mut high[k][3]);
             }
         }
     }
@@ -3561,7 +3658,7 @@ impl Bc7e {
                         pixels,
                     );
                     if xl > xh {
-                        std::mem::swap(&mut xl, &mut xh);
+                        core::mem::swap(&mut xl, &mut xh);
                     }
                     la = clampi(f2i(fmath::floor(xl * (63.0f32 / 255.0f32) + 0.5)), 0, 63) as u32;
                     ha = clampi(f2i(fmath::floor(xh * (63.0f32 / 255.0f32) + 0.5)), 0, 63) as u32;
@@ -3673,7 +3770,7 @@ impl Bc7e {
                     let mut new_lo_a = clampi(f2i(fmath::floor(xl + 0.5)), 0, 255) as u32;
                     let mut new_hi_a = clampi(f2i(fmath::floor(xh + 0.5)), 0, 255) as u32;
                     if new_lo_a > new_hi_a {
-                        std::mem::swap(&mut new_lo_a, &mut new_hi_a);
+                        core::mem::swap(&mut new_lo_a, &mut new_hi_a);
                     }
 
                     if new_lo_a == lo_a && new_hi_a == hi_a {

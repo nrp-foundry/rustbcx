@@ -5,7 +5,7 @@
 ---
 
 - [Benchmarks](#benchmarks)
-- [The `nightly-simd` feature](#the-nightly-simd-feature)
+- [4-wide vectorisation and `nightly-simd`](#4-wide-vectorisation-and-nightly-simd)
 - [Comparison with the originals](#comparison-with-the-originals)
 
 ## Benchmarks
@@ -14,8 +14,8 @@ Throughput for a 512 × 512 image (16,384 blocks) on a two-core x86-64 machine, 
 of blocks per second, best of three runs. Reproduce the table on your own hardware with
 `cargo run --release --example bench`.
 
-The encoders' lookup tables are built once per process, in about 26 milliseconds, and are
-excluded from these figures.
+The encoders' lookup tables are built once per process (or at compile time under `#![no_std]`)
+and are excluded from these figures.
 
 | Configuration | One thread | Two threads |
 |---|---|---|
@@ -34,24 +34,25 @@ excluded from these figures.
 | BC6H, `basic` | 80 | 153 |
 | BC6H, `veryslow` | 6.5 | 12 |
 
-## The `nightly-simd` feature
+## 4-wide vectorisation and `nightly-simd`
 
-With a nightly compiler, the `nightly-simd` feature makes `bc7e` evaluate a set of endpoints
-for four pixels at a time using `std::simd`, where the default build evaluates one:
+`src/lanes.rs` provides 4-lane float (`F4`) and 32-bit integer (`I4`) vector types used
+across the 16-texel inner loops of `bc7e`, `bc7enc`, `bc6h_enc` and `rgbcx` (including
+palette/selector squared-error evaluation, colour-cell PCA dot products, non-fused multiply-add
+matching scalar IEEE-754 rounding, and left-to-right ordered float reductions).
+
+On stable Rust (`default`), `F4` and `I4` wrap `[f32; 4]` and `[i32; 4]` arrays structured so
+LLVM auto-vectorises each 4-pixel step cleanly into SSE2/NEON/Wasm SIMD128 instructions. With
+a nightly compiler, enabling the `nightly-simd` feature switches `F4` and `I4` directly to
+`core::simd::{f32x4, i32x4}` with identical method signatures and bit-for-bit identical
+output across all golden test suites:
 
 ```text
 cargo +nightly build --release --features nightly-simd
 ```
 
-The output is unchanged, and `bc7e` is about 10% faster at its `basic` profile and above
-(about 8% fewer instructions at `slowest`).
-
-Writing the same loop four pixels at a time without `std::simd` proved slower than the
-original's loop, which the compiler already vectorises across a palette's colours, so the
-default build keeps the original.
-
-`std::simd` is not yet stable, and a later nightly may require changes to the feature's few
-lines. They were last built against the `std::simd` of Rust 1.97.
+`core::simd` (`portable_simd`) is not yet stable, so `nightly-simd` is opt-in and excluded
+from default features and `docs.rs` builds.
 
 ## Comparison with the originals
 

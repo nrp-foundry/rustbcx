@@ -1,7 +1,7 @@
 # Checks every push and pull request, with the Rust of rust-toolchain.toml: the formatting (the
-# Rust style guide's, by rustfmt), clippy, the documentation and the tests, the golden tests
-# against the originals among them. The comparison with the originals themselves
-# (compare/compare.sh) needs their checkouts and is not run here.
+# Rust style guide's, by rustfmt), clippy, the documentation, no_std embedded/Wasm targets, and
+# the tests, the golden tests against the originals among them. The comparison with the
+# originals themselves (compare/compare.sh) needs their checkouts and is not run here.
 name: CI
 
 on:
@@ -21,13 +21,21 @@ jobs:
         with:
           toolchain: "1.100"
           components: rustfmt, clippy
+          targets: thumbv7em-none-eabihf, wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - name: Formatting
         run: cargo fmt --check
       - name: Clippy
         run: cargo clippy --release --all-targets -- -D warnings
-      - name: Check without default features
-        run: cargo test --no-default-features
+      - name: Clippy (no default features)
+        run: cargo clippy --no-default-features --lib -- -D warnings
+      - name: Check embedded and Wasm no_std targets
+        run: |
+          cargo check --no-default-features --target thumbv7em-none-eabihf
+          cargo check --no-default-features --target wasm32-unknown-unknown
+          cargo check --no-default-features --features dds,ktx
+      - name: Test without default features
+        run: cargo test --no-default-features --lib
       - name: Documentation
         run: cargo doc --no-deps
         env:
@@ -37,7 +45,7 @@ jobs:
       - name: Tests (release)
         run: cargo test --release
 
-  # The `nightly-simd` feature builds only with a nightly compiler, whose `std::simd` can
+  # The `nightly-simd` feature builds only with a nightly compiler, whose `core::simd` can
   # change: a failure here is reported but does not fail the run.
   nightly-simd:
     runs-on: ubuntu-latest
@@ -51,4 +59,7 @@ jobs:
         run: |
           cargo +nightly test --release --features nightly-simd --lib lanes
           cargo +nightly test --release --features nightly-simd --lib bc7e
-          cargo +nightly test --release --features nightly-simd --test bc7e_golden --test rdo_golden
+          cargo +nightly test --release --features nightly-simd --lib bc7enc
+          cargo +nightly test --release --features nightly-simd --lib bc6h_enc
+          cargo +nightly test --release --features nightly-simd --lib rgbcx
+          cargo +nightly test --release --features nightly-simd --test bc2_golden --test bc6h_enc_golden --test bc7e_golden --test rdo_golden

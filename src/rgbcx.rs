@@ -8,6 +8,8 @@
 // (As in the original, loops index several arrays in step and functions take the original's parameters.)
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 
+use crate::fmath;
+use crate::lanes::{F4, I4};
 use crate::rgbcx_tables::{
     BEST_TOTAL_ORDERINGS3, BEST_TOTAL_ORDERINGS4, MIDPOINT5, MIDPOINT6,
     NUM_UNIQUE_TOTAL_ORDERINGS3, NUM_UNIQUE_TOTAL_ORDERINGS4, UNIQUE_TOTAL_ORDERS3,
@@ -123,7 +125,7 @@ fn f2i(value: f32) -> i32 {
 }
 
 #[inline]
-fn iabs(i: i32) -> u32 {
+const fn iabs(i: i32) -> u32 {
     if i < 0 {
         i.wrapping_neg() as u32
     } else {
@@ -180,45 +182,45 @@ fn maximum3(a: f32, b: f32, c: f32) -> f32 {
 // v0, v1 = unexpanded DXT1 endpoint values (5/6-bits)
 // c0, c1 = expanded DXT1 endpoint values (8-bits)
 #[inline]
-fn interp_5_6_ideal(c0: i32, c1: i32) -> i32 {
+const fn interp_5_6_ideal(c0: i32, c1: i32) -> i32 {
     (c0 * 2 + c1) / 3
 }
 #[inline]
-fn interp_5_6_ideal_round(c0: i32, c1: i32) -> i32 {
+const fn interp_5_6_ideal_round(c0: i32, c1: i32) -> i32 {
     (c0 * 2 + c1 + 1) / 3
 }
 #[inline]
-fn interp_half_5_6_ideal(c0: i32, c1: i32) -> i32 {
+const fn interp_half_5_6_ideal(c0: i32, c1: i32) -> i32 {
     (c0 + c1) / 2
 }
 #[inline]
-fn interp_5_nv(v0: i32, v1: i32) -> i32 {
+const fn interp_5_nv(v0: i32, v1: i32) -> i32 {
     ((2 * v0 + v1) * 22) / 8
 }
 #[inline]
-fn interp_6_nv(c0: i32, c1: i32) -> i32 {
+const fn interp_6_nv(c0: i32, c1: i32) -> i32 {
     let gdiff = c1 - c0;
     (256 * c0 + (gdiff / 4) + 128 + gdiff * 80) / 256
 }
 #[inline]
-fn interp_half_5_nv(v0: i32, v1: i32) -> i32 {
+const fn interp_half_5_nv(v0: i32, v1: i32) -> i32 {
     ((v0 + v1) * 33) / 8
 }
 #[inline]
-fn interp_half_6_nv(c0: i32, c1: i32) -> i32 {
+const fn interp_half_6_nv(c0: i32, c1: i32) -> i32 {
     let gdiff = c1 - c0;
     (256 * c0 + gdiff / 4 + 128 + gdiff * 128) / 256
 }
 #[inline]
-fn interp_5_6_amd(c0: i32, c1: i32) -> i32 {
+const fn interp_5_6_amd(c0: i32, c1: i32) -> i32 {
     (c0 * 43 + c1 * 21 + 32) >> 6
 }
 #[inline]
-fn interp_half_5_6_amd(c0: i32, c1: i32) -> i32 {
+const fn interp_half_5_6_amd(c0: i32, c1: i32) -> i32 {
     (c0 + c1 + 1) >> 1
 }
 
-fn interp_5(v0: i32, v1: i32, c0: i32, c1: i32, mode: Bc1ApproxMode) -> i32 {
+const fn interp_5(v0: i32, v1: i32, c0: i32, c1: i32, mode: Bc1ApproxMode) -> i32 {
     match mode {
         Bc1ApproxMode::NVidia => interp_5_nv(v0, v1),
         Bc1ApproxMode::Amd => interp_5_6_amd(c0, c1),
@@ -227,7 +229,7 @@ fn interp_5(v0: i32, v1: i32, c0: i32, c1: i32, mode: Bc1ApproxMode) -> i32 {
     }
 }
 
-fn interp_6(c0: i32, c1: i32, mode: Bc1ApproxMode) -> i32 {
+const fn interp_6(c0: i32, c1: i32, mode: Bc1ApproxMode) -> i32 {
     match mode {
         Bc1ApproxMode::NVidia => interp_6_nv(c0, c1),
         Bc1ApproxMode::Amd => interp_5_6_amd(c0, c1),
@@ -236,7 +238,7 @@ fn interp_6(c0: i32, c1: i32, mode: Bc1ApproxMode) -> i32 {
     }
 }
 
-fn interp_half_5(v0: i32, v1: i32, c0: i32, c1: i32, mode: Bc1ApproxMode) -> i32 {
+const fn interp_half_5(v0: i32, v1: i32, c0: i32, c1: i32, mode: Bc1ApproxMode) -> i32 {
     match mode {
         Bc1ApproxMode::NVidia => interp_half_5_nv(v0, v1),
         Bc1ApproxMode::Amd => interp_half_5_6_amd(c0, c1),
@@ -244,7 +246,7 @@ fn interp_half_5(v0: i32, v1: i32, c0: i32, c1: i32, mode: Bc1ApproxMode) -> i32
     }
 }
 
-fn interp_half_6(c0: i32, c1: i32, mode: Bc1ApproxMode) -> i32 {
+const fn interp_half_6(c0: i32, c1: i32, mode: Bc1ApproxMode) -> i32 {
     match mode {
         Bc1ApproxMode::NVidia => interp_half_6_nv(c0, c1),
         Bc1ApproxMode::Amd => interp_half_5_6_amd(c0, c1),
@@ -260,42 +262,118 @@ struct Bc1MatchEntry {
     e: u8,
 }
 
-fn prepare_bc1_single_color_table(
+const fn prepare_bc1_single_color_table(
     expand: &[u8],
     mode: Bc1ApproxMode,
     half: bool,
 ) -> [Bc1MatchEntry; 256] {
     let size = expand.len() as i32;
-    let mut table = [Bc1MatchEntry::default(); 256];
-    for (i, entry) in table.iter_mut().enumerate() {
-        let mut lowest_e = 256i32;
-        for lo in 0..size {
-            let lo_e = i32::from(expand[lo as usize]);
-            for hi in 0..size {
-                let hi_e = i32::from(expand[hi as usize]);
+    let is_ideal = matches!(mode, Bc1ApproxMode::Ideal | Bc1ApproxMode::IdealRound4);
+    let empty = Bc1MatchEntry { hi: 0, lo: 0, e: 0 };
+    let mut table = [empty; 256];
+    let mut lowest_e = [256i32; 256];
+
+    // 1. Evaluate all `lo == hi` pairs first (`<= 64` pairs): on ties, later `lo == hi` wins, and
+    //    `lo == hi` always beats `lo != hi` on equal error.
+    let mut eq_lo = 0i32;
+    while eq_lo < size {
+        let lo_e = expand[eq_lo as usize] as i32;
+        let v = match (size == 32, half) {
+            (true, false) => interp_5(eq_lo, eq_lo, lo_e, lo_e, mode),
+            (false, false) => interp_6(lo_e, lo_e, mode),
+            (true, true) => interp_half_5(eq_lo, eq_lo, lo_e, lo_e, mode),
+            (false, true) => interp_half_6(lo_e, lo_e, mode),
+        };
+        let mut i = 0usize;
+        while i < 256 {
+            let e = iabs(v - i as i32) as i32;
+            if e <= lowest_e[i] {
+                table[i] = Bc1MatchEntry {
+                    hi: eq_lo as u8,
+                    lo: eq_lo as u8,
+                    e: e as u8,
+                };
+                lowest_e[i] = e;
+            }
+            i += 1;
+        }
+        eq_lo += 1;
+    }
+
+    // 2. Group `lo != hi` pairs (`<= 4,032` pairs) by their interpolated 8-bit value `v`: within
+    //    each `v`, only the earliest `(lo, hi)` achieving minimum `penalty` can ever win on `<`.
+    let mut neq_pen = [1000i32; 256];
+    let mut neq_rank = [u32::MAX; 256];
+    let mut neq_hi = [0u8; 256];
+    let mut neq_lo = [0u8; 256];
+    let mut rank = 0u32;
+    let mut lo = 0i32;
+    while lo < size {
+        let lo_e = expand[lo as usize] as i32;
+        let mut hi = 0i32;
+        while hi < size {
+            if lo != hi {
+                let hi_e = expand[hi as usize] as i32;
                 let v = match (size == 32, half) {
                     (true, false) => interp_5(hi, lo, hi_e, lo_e, mode),
                     (false, false) => interp_6(hi_e, lo_e, mode),
                     (true, true) => interp_half_5(hi, lo, hi_e, lo_e, mode),
                     (false, true) => interp_half_6(hi_e, lo_e, mode),
                 };
-                let mut e = iabs(v - i as i32) as i32;
-
-                // We only need to factor in 3% error in BC1 ideal mode.
-                if mode == Bc1ApproxMode::Ideal || mode == Bc1ApproxMode::IdealRound4 {
-                    e += ((iabs(hi_e - lo_e) * 3) / 100) as i32;
-                }
-
-                // Favor equal endpoints, for lower error on actual
-                // GPU's which approximate the interpolation.
-                if e < lowest_e || (e == lowest_e && lo == hi) {
-                    entry.hi = hi as u8;
-                    entry.lo = lo as u8;
-                    entry.e = e as u8;
-                    lowest_e = e;
+                let pen = if is_ideal {
+                    ((iabs(hi_e - lo_e) * 3) / 100) as i32
+                } else {
+                    0
+                };
+                let vu = v as usize;
+                if pen < neq_pen[vu] {
+                    neq_pen[vu] = pen;
+                    neq_rank[vu] = rank;
+                    neq_hi[vu] = hi as u8;
+                    neq_lo[vu] = lo as u8;
                 }
             }
+            rank += 1;
+            hi += 1;
         }
+        lo += 1;
+    }
+
+    // 3. For each target `i`, check only `v` within `|v - i| < lowest_e[i]` (at most ~9 buckets).
+    //    `best_rank` starts at `0` (the rank of `lo == hi == 0`), and every `lo != hi` pair has
+    //    `neq_rank >= 1`, so `lo != hi` can never overwrite `lo == hi` on a tie (`e == best_e`).
+    let mut i = 0usize;
+    while i < 256 {
+        let mut best_e = lowest_e[i];
+        let mut best_rank = 0u32;
+        if best_e > 0 {
+            let lo_bound = i as i32 - (best_e - 1);
+            let hi_bound = i as i32 + (best_e - 1);
+            let v_min = if lo_bound < 0 { 0 } else { lo_bound as usize };
+            let v_max = if hi_bound > 255 {
+                255
+            } else {
+                hi_bound as usize
+            };
+            let mut vu = v_min;
+            while vu <= v_max {
+                let pen = neq_pen[vu];
+                if pen < 1000 {
+                    let e = iabs(vu as i32 - i as i32) as i32 + pen;
+                    if e < best_e || (e == best_e && neq_rank[vu] < best_rank) {
+                        best_e = e;
+                        best_rank = neq_rank[vu];
+                        table[i] = Bc1MatchEntry {
+                            hi: neq_hi[vu],
+                            lo: neq_lo[vu],
+                            e: e as u8,
+                        };
+                    }
+                }
+                vu += 1;
+            }
+        }
+        i += 1;
     }
     table
 }
@@ -309,7 +387,7 @@ const WEIGHT_VALS3: [u32; 3] = [0x0000_0004, 0x0004_0000, 0x0001_0101];
 
 /// `compute_selector_factors4` and `compute_selector_factors3`: (iz00, iz10, iz11) for the
 /// weights of a histogram of selectors.
-fn compute_selector_factors(weight_accum: u32, numerator: f32) -> [f32; 3] {
+const fn compute_selector_factors(weight_accum: u32, numerator: f32) -> [f32; 3] {
     let z00 = ((weight_accum >> 16) & 0xFF) as f32;
     let z10 = ((weight_accum >> 8) & 0xFF) as f32;
     let z11 = (weight_accum & 0xFF) as f32;
@@ -362,10 +440,10 @@ struct RgbcxTables {
     match6_equals_1: [Bc1MatchEntry; 256],
     match5_half: [Bc1MatchEntry; 256],
     match6_half: [Bc1MatchEntry; 256],
-    total_ordering4_hash: Box<[u16; 4096]>,
-    selector_factors4: Vec<[f32; 3]>,
+    total_ordering4_hash: [u16; 4096],
+    selector_factors4: [[f32; 3]; NUM_UNIQUE_TOTAL_ORDERINGS4],
     total_ordering3_hash: [u16; 256],
-    selector_factors3: Vec<[f32; 3]>,
+    selector_factors3: [[f32; 3]; NUM_UNIQUE_TOTAL_ORDERINGS3],
 }
 
 /// The encoder for BC1 and BC3 blocks: the tables `rgbcx::init` makes, for one way of
@@ -376,8 +454,8 @@ pub struct Rgbcx {
     tables: &'static RgbcxTables,
 }
 
-impl std::fmt::Debug for Rgbcx {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for Rgbcx {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Rgbcx")
             .field("approx_mode", &self.approx_mode)
             .finish_non_exhaustive()
@@ -411,54 +489,87 @@ impl Rgbcx {
     /// then on.
     #[must_use]
     pub fn new(mode: Bc1ApproxMode) -> Rgbcx {
-        static TABLES: [std::sync::OnceLock<RgbcxTables>; 4] =
-            [const { std::sync::OnceLock::new() }; 4];
-        let tables = TABLES[mode as usize].get_or_init(|| Rgbcx::make_tables(mode));
-        Rgbcx {
-            approx_mode: mode,
-            tables,
+        #[cfg(feature = "std")]
+        {
+            static TABLES: [std::sync::OnceLock<RgbcxTables>; 4] =
+                [const { std::sync::OnceLock::new() }; 4];
+            let tables = TABLES[mode as usize].get_or_init(|| Rgbcx::make_tables(mode));
+            Rgbcx {
+                approx_mode: mode,
+                tables,
+            }
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            static IDEAL: RgbcxTables = Rgbcx::make_tables(Bc1ApproxMode::Ideal);
+            static NVIDIA: RgbcxTables = Rgbcx::make_tables(Bc1ApproxMode::NVidia);
+            static AMD: RgbcxTables = Rgbcx::make_tables(Bc1ApproxMode::Amd);
+            static IDEAL_ROUND4: RgbcxTables = Rgbcx::make_tables(Bc1ApproxMode::IdealRound4);
+            let tables = match mode {
+                Bc1ApproxMode::Ideal => &IDEAL,
+                Bc1ApproxMode::NVidia => &NVIDIA,
+                Bc1ApproxMode::Amd => &AMD,
+                Bc1ApproxMode::IdealRound4 => &IDEAL_ROUND4,
+            };
+            Rgbcx {
+                approx_mode: mode,
+                tables,
+            }
         }
     }
 
     /// Makes the tables.
-    fn make_tables(mode: Bc1ApproxMode) -> RgbcxTables {
+    const fn make_tables(mode: Bc1ApproxMode) -> RgbcxTables {
         let mut bc1_expand5 = [0u8; 32];
-        for (i, value) in bc1_expand5.iter_mut().enumerate() {
-            *value = ((i << 3) | (i >> 2)) as u8;
+        let mut i = 0usize;
+        while i < 32 {
+            bc1_expand5[i] = ((i << 3) | (i >> 2)) as u8;
+            i += 1;
         }
         let mut bc1_expand6 = [0u8; 64];
-        for (i, value) in bc1_expand6.iter_mut().enumerate() {
-            *value = ((i << 2) | (i >> 4)) as u8;
+        let mut i = 0usize;
+        while i < 64 {
+            bc1_expand6[i] = ((i << 2) | (i >> 4)) as u8;
+            i += 1;
         }
 
-        let mut total_ordering4_hash = Box::new([0u16; 4096]);
-        let mut selector_factors4 = Vec::with_capacity(NUM_UNIQUE_TOTAL_ORDERINGS4);
-        for (i, hist) in UNIQUE_TOTAL_ORDERS4.iter().enumerate() {
-            if !hist.contains(&16) {
-                let index = usize::from(hist[0])
-                    | (usize::from(hist[1]) << 4)
-                    | (usize::from(hist[2]) << 8);
+        let mut total_ordering4_hash = [0u16; 4096];
+        let mut selector_factors4 = [[0.0f32; 3]; NUM_UNIQUE_TOTAL_ORDERINGS4];
+        let mut i = 0usize;
+        while i < NUM_UNIQUE_TOTAL_ORDERINGS4 {
+            let hist = UNIQUE_TOTAL_ORDERS4[i];
+            if hist[0] != 16 && hist[1] != 16 && hist[2] != 16 && hist[3] != 16 {
+                let index =
+                    (hist[0] as usize) | ((hist[1] as usize) << 4) | ((hist[2] as usize) << 8);
                 total_ordering4_hash[index] = i as u16;
             }
             let mut weight_accum = 0u32;
-            for sel in 0..4 {
-                weight_accum += WEIGHT_VALS4[sel] * u32::from(hist[sel]);
+            let mut sel = 0usize;
+            while sel < 4 {
+                weight_accum += WEIGHT_VALS4[sel] * (hist[sel] as u32);
+                sel += 1;
             }
-            selector_factors4.push(compute_selector_factors(weight_accum, 3.0));
+            selector_factors4[i] = compute_selector_factors(weight_accum, 3.0);
+            i += 1;
         }
 
         let mut total_ordering3_hash = [0u16; 256];
-        let mut selector_factors3 = Vec::with_capacity(NUM_UNIQUE_TOTAL_ORDERINGS3);
-        for (i, hist) in UNIQUE_TOTAL_ORDERS3.iter().enumerate() {
-            if !hist.contains(&16) {
-                let index = usize::from(hist[0]) | (usize::from(hist[1]) << 4);
+        let mut selector_factors3 = [[0.0f32; 3]; NUM_UNIQUE_TOTAL_ORDERINGS3];
+        let mut i = 0usize;
+        while i < NUM_UNIQUE_TOTAL_ORDERINGS3 {
+            let hist = UNIQUE_TOTAL_ORDERS3[i];
+            if hist[0] != 16 && hist[1] != 16 && hist[2] != 16 {
+                let index = (hist[0] as usize) | ((hist[1] as usize) << 4);
                 total_ordering3_hash[index] = i as u16;
             }
             let mut weight_accum = 0u32;
-            for sel in 0..3 {
-                weight_accum += WEIGHT_VALS3[sel] * u32::from(hist[sel]);
+            let mut sel = 0usize;
+            while sel < 3 {
+                weight_accum += WEIGHT_VALS3[sel] * (hist[sel] as u32);
+                sel += 1;
             }
-            selector_factors3.push(compute_selector_factors(weight_accum, 2.0));
+            selector_factors3[i] = compute_selector_factors(weight_accum, 2.0);
+            i += 1;
         }
 
         RgbcxTables {
@@ -509,7 +620,7 @@ impl Rgbcx {
                     | i32::from(self.tables.match5_half[fb].lo);
 
                 if max16 > min16 {
-                    std::mem::swap(&mut max16, &mut min16);
+                    core::mem::swap(&mut max16, &mut min16);
                 }
             }
         }
@@ -540,7 +651,7 @@ impl Rgbcx {
             }
 
             if max16 < min16 {
-                std::mem::swap(&mut max16, &mut min16);
+                core::mem::swap(&mut max16, &mut min16);
                 mask ^= 0x55;
             }
         }
@@ -792,7 +903,7 @@ fn bc1_encode4(
                 invert_mask = 0x55;
             }
         } else if lc16 < hc16 {
-            std::mem::swap(&mut lc16, &mut hc16);
+            core::mem::swap(&mut lc16, &mut hc16);
             invert_mask = 0x55;
         }
 
@@ -826,7 +937,7 @@ fn bc1_encode3(
 
     let mut invert_flag = false;
     if lc16 > hc16 {
-        std::mem::swap(&mut lc16, &mut hc16);
+        core::mem::swap(&mut lc16, &mut hc16);
         invert_flag = true;
     }
 
@@ -868,16 +979,40 @@ fn sums_along_axis(
     let b3 = (hb << 3) | (hb >> 2);
 
     let (ar, ag, ab) = (r3 - r0, g3 - g0, b3 - b0);
+    let v_ar = I4::splat(ar);
+    let v_ag = I4::splat(ag);
+    let v_ab = I4::splat(ab);
+    let v_base = I4::splat(0x0100_0000);
 
     let mut dots = [0i32; 16];
-    for i in 0..16 {
-        let (r, g, b) = (
-            i32::from(pixels[i][0]),
-            i32::from(pixels[i][1]),
-            i32::from(pixels[i][2]),
-        );
-        let d = 0x0100_0000 + (r * ar + g * ag + b * ab);
-        dots[i] = (d << 4) + i as i32;
+    for row in 0..4 {
+        let base = row * 4;
+        let r = I4::from_array([
+            i32::from(pixels[base][0]),
+            i32::from(pixels[base + 1][0]),
+            i32::from(pixels[base + 2][0]),
+            i32::from(pixels[base + 3][0]),
+        ]);
+        let g = I4::from_array([
+            i32::from(pixels[base][1]),
+            i32::from(pixels[base + 1][1]),
+            i32::from(pixels[base + 2][1]),
+            i32::from(pixels[base + 3][1]),
+        ]);
+        let b = I4::from_array([
+            i32::from(pixels[base][2]),
+            i32::from(pixels[base + 1][2]),
+            i32::from(pixels[base + 2][2]),
+            i32::from(pixels[base + 3][2]),
+        ]);
+        let idx = I4::from_array([
+            base as i32,
+            (base + 1) as i32,
+            (base + 2) as i32,
+            (base + 3) as i32,
+        ]);
+        let d = v_base.add(r.mul(v_ar).add(g.mul(v_ag)).add(b.mul(v_ab)));
+        dots[base..base + 4].copy_from_slice(&d.shl(4).add(idx).to_array());
     }
 
     dots.sort_unstable();
@@ -1000,7 +1135,6 @@ impl Rgbcx {
         sels: &mut [u8; 16],
         force_selectors: Option<&[u8; 16]>,
     ) {
-        const SELS: [u8; 4] = [3, 2, 1, 0];
         if let Some(forced) = force_selectors {
             *sels = *forced;
             return;
@@ -1025,11 +1159,45 @@ impl Rgbcx {
         ag *= 2;
         ab *= 2;
 
-        for i in 0..16 {
-            let d = i32::from(pixels[i][0]) * ar
-                + i32::from(pixels[i][1]) * ag
-                + i32::from(pixels[i][2]) * ab;
-            sels[i] = SELS[usize::from(d <= t0) + usize::from(d < t1) + usize::from(d < t2)];
+        let v_ar = I4::splat(ar);
+        let v_ag = I4::splat(ag);
+        let v_ab = I4::splat(ab);
+        let v_t0 = I4::splat(t0);
+        let v_t1 = I4::splat(t1);
+        let v_t2 = I4::splat(t2);
+        let v_zero = I4::splat(0);
+        let v_one = I4::splat(1);
+        let v_three = I4::splat(3);
+
+        for row in 0..4 {
+            let base = row * 4;
+            let r = I4::from_array([
+                i32::from(pixels[base][0]),
+                i32::from(pixels[base + 1][0]),
+                i32::from(pixels[base + 2][0]),
+                i32::from(pixels[base + 3][0]),
+            ]);
+            let g = I4::from_array([
+                i32::from(pixels[base][1]),
+                i32::from(pixels[base + 1][1]),
+                i32::from(pixels[base + 2][1]),
+                i32::from(pixels[base + 3][1]),
+            ]);
+            let b = I4::from_array([
+                i32::from(pixels[base][2]),
+                i32::from(pixels[base + 1][2]),
+                i32::from(pixels[base + 2][2]),
+                i32::from(pixels[base + 3][2]),
+            ]);
+            let d = r.mul(v_ar).add(g.mul(v_ag)).add(b.mul(v_ab));
+            let rank = d
+                .where_less_eq(v_t0, v_one, v_zero)
+                .add(d.where_less(v_t1, v_one, v_zero))
+                .add(d.where_less(v_t2, v_one, v_zero));
+            let sel = v_three.sub(rank).to_array();
+            for lane in 0..4 {
+                sels[base + lane] = sel[lane] as u8;
+            }
         }
     }
 
@@ -1045,7 +1213,6 @@ impl Rgbcx {
         sels: &mut [u8; 16],
         cur_err: u32,
     ) -> u32 {
-        const SELS: [u8; 4] = [3, 2, 1, 0];
         let [block_r, block_g, block_b] = self.bc1_get_block_colors4(
             lr as u32, lg as u32, lb as u32, hr as u32, hg as u32, hb as u32,
         );
@@ -1065,22 +1232,70 @@ impl Rgbcx {
         ag *= 2;
         ab *= 2;
 
+        let v_ar = I4::splat(ar);
+        let v_ag = I4::splat(ag);
+        let v_ab = I4::splat(ab);
+        let v_t0 = I4::splat(t0);
+        let v_t1 = I4::splat(t1);
+        let v_t2 = I4::splat(t2);
+        let v_zero = I4::splat(0);
+        let v_one = I4::splat(1);
+        let v_three = I4::splat(3);
+
         let mut total_err = 0u32;
 
         for row in 0..4 {
-            for i in row * 4..row * 4 + 4 {
-                let d = i32::from(pixels[i][0]) * ar
-                    + i32::from(pixels[i][1]) * ag
-                    + i32::from(pixels[i][2]) * ab;
-                sels[i] = SELS[usize::from(d <= t0) + usize::from(d < t1) + usize::from(d < t2)];
+            let base = row * 4;
+            let r = I4::from_array([
+                i32::from(pixels[base][0]),
+                i32::from(pixels[base + 1][0]),
+                i32::from(pixels[base + 2][0]),
+                i32::from(pixels[base + 3][0]),
+            ]);
+            let g = I4::from_array([
+                i32::from(pixels[base][1]),
+                i32::from(pixels[base + 1][1]),
+                i32::from(pixels[base + 2][1]),
+                i32::from(pixels[base + 3][1]),
+            ]);
+            let b = I4::from_array([
+                i32::from(pixels[base][2]),
+                i32::from(pixels[base + 1][2]),
+                i32::from(pixels[base + 2][2]),
+                i32::from(pixels[base + 3][2]),
+            ]);
+            let d = r.mul(v_ar).add(g.mul(v_ag)).add(b.mul(v_ab));
+            let rank = d
+                .where_less_eq(v_t0, v_one, v_zero)
+                .add(d.where_less(v_t1, v_one, v_zero))
+                .add(d.where_less(v_t2, v_one, v_zero));
+            let sel = v_three.sub(rank).to_array();
+            for lane in 0..4 {
+                sels[base + lane] = sel[lane] as u8;
             }
-            for i in row * 4..row * 4 + 4 {
-                let sel = usize::from(sels[i]);
-                let err = squarei(i32::from(pixels[i][0]) - block_r[sel] as i32)
-                    + squarei(i32::from(pixels[i][1]) - block_g[sel] as i32)
-                    + squarei(i32::from(pixels[i][2]) - block_b[sel] as i32);
-                total_err = total_err.wrapping_add(err as u32);
-            }
+            let br = I4::from_array([
+                block_r[sel[0] as usize] as i32,
+                block_r[sel[1] as usize] as i32,
+                block_r[sel[2] as usize] as i32,
+                block_r[sel[3] as usize] as i32,
+            ]);
+            let bg = I4::from_array([
+                block_g[sel[0] as usize] as i32,
+                block_g[sel[1] as usize] as i32,
+                block_g[sel[2] as usize] as i32,
+                block_g[sel[3] as usize] as i32,
+            ]);
+            let bb = I4::from_array([
+                block_b[sel[0] as usize] as i32,
+                block_b[sel[1] as usize] as i32,
+                block_b[sel[2] as usize] as i32,
+                block_b[sel[3] as usize] as i32,
+            ]);
+            let dr = r.sub(br);
+            let dg = g.sub(bg);
+            let db = b.sub(bb);
+            let row_err = dr.mul(dr).add(dg.mul(dg)).add(db.mul(db)).sum() as u32;
+            total_err = total_err.wrapping_add(row_err);
 
             if total_err >= cur_err {
                 break;
@@ -1090,6 +1305,7 @@ impl Rgbcx {
         total_err
     }
 
+    #[allow(clippy::too_many_lines)]
     fn bc1_find_sels4_check2_err(
         &self,
         pixels: &[Color32; 16],
@@ -1105,56 +1321,121 @@ impl Rgbcx {
         let [block_r, block_g, block_b] = self.bc1_get_block_colors4(
             lr as u32, lg as u32, lb as u32, hr as u32, hg as u32, hb as u32,
         );
-        let block = |channel: &[u32; 4], sel: i32| channel[sel as usize] as i32;
 
         let dr = block_r[3] as i32 - block_r[0] as i32;
         let dg = block_g[3] as i32 - block_g[0] as i32;
         let db = block_b[3] as i32 - block_b[0] as i32;
 
         let f = 4.0f32 / ((squarei(dr) + squarei(dg) + squarei(db)) as f32 + 0.000_001_25_f32);
+        let v_br0 = I4::splat(block_r[0] as i32);
+        let v_bg0 = I4::splat(block_g[0] as i32);
+        let v_bb0 = I4::splat(block_b[0] as i32);
+        let v_dr = I4::splat(dr);
+        let v_dg = I4::splat(dg);
+        let v_db = I4::splat(db);
+        let v_f = F4::splat(f);
+        let v_half = F4::splat(0.5);
+        let v_zero = I4::splat(0);
+        let v_one = I4::splat(1);
+        let v_three = I4::splat(3);
 
         let mut total_err = 0u32;
 
-        for i in 0..16 {
-            let (r, g, b) = (
-                i32::from(pixels[i][0]),
-                i32::from(pixels[i][1]),
-                i32::from(pixels[i][2]),
+        for row in 0..4 {
+            let base = row * 4;
+            let r = I4::from_array([
+                i32::from(pixels[base][0]),
+                i32::from(pixels[base + 1][0]),
+                i32::from(pixels[base + 2][0]),
+                i32::from(pixels[base + 3][0]),
+            ]);
+            let g = I4::from_array([
+                i32::from(pixels[base][1]),
+                i32::from(pixels[base + 1][1]),
+                i32::from(pixels[base + 2][1]),
+                i32::from(pixels[base + 3][1]),
+            ]);
+            let b = I4::from_array([
+                i32::from(pixels[base][2]),
+                i32::from(pixels[base + 1][2]),
+                i32::from(pixels[base + 2][2]),
+                i32::from(pixels[base + 3][2]),
+            ]);
+
+            let dot = r
+                .sub(v_br0)
+                .mul(v_dr)
+                .add(g.sub(v_bg0).mul(v_dg))
+                .add(b.sub(v_bb0).mul(v_db));
+            let sel_v = dot
+                .to_f4()
+                .mul_add_unfused(v_f, v_half)
+                .to_i4()
+                .clamp(v_one, v_three);
+            let sel_m1 = sel_v.sub(v_one);
+            let sel = sel_v.to_array();
+            let sm1 = sel_m1.to_array();
+
+            let dr0 = I4::from_array([
+                block_r[sm1[0] as usize] as i32,
+                block_r[sm1[1] as usize] as i32,
+                block_r[sm1[2] as usize] as i32,
+                block_r[sm1[3] as usize] as i32,
+            ])
+            .sub(r);
+            let dg0 = I4::from_array([
+                block_g[sm1[0] as usize] as i32,
+                block_g[sm1[1] as usize] as i32,
+                block_g[sm1[2] as usize] as i32,
+                block_g[sm1[3] as usize] as i32,
+            ])
+            .sub(g);
+            let db0 = I4::from_array([
+                block_b[sm1[0] as usize] as i32,
+                block_b[sm1[1] as usize] as i32,
+                block_b[sm1[2] as usize] as i32,
+                block_b[sm1[3] as usize] as i32,
+            ])
+            .sub(b);
+            let err0 = dr0.mul(dr0).add(dg0.mul(dg0)).add(db0.mul(db0));
+
+            let dr1 = I4::from_array([
+                block_r[sel[0] as usize] as i32,
+                block_r[sel[1] as usize] as i32,
+                block_r[sel[2] as usize] as i32,
+                block_r[sel[3] as usize] as i32,
+            ])
+            .sub(r);
+            let dg1 = I4::from_array([
+                block_g[sel[0] as usize] as i32,
+                block_g[sel[1] as usize] as i32,
+                block_g[sel[2] as usize] as i32,
+                block_g[sel[3] as usize] as i32,
+            ])
+            .sub(g);
+            let db1 = I4::from_array([
+                block_b[sel[0] as usize] as i32,
+                block_b[sel[1] as usize] as i32,
+                block_b[sel[2] as usize] as i32,
+                block_b[sel[3] as usize] as i32,
+            ])
+            .sub(b);
+            let err1 = dr1.mul(dr1).add(dg1.mul(dg1)).add(db1.mul(db1));
+
+            let use_m1 = err0.where_less(err1, v_one, v_zero).bitor(
+                err0.where_equal(err1, v_one, v_zero)
+                    .bitand(sel_m1.where_equal(v_zero, v_one, v_zero)),
             );
+            let best_sels = use_m1.select_i4(sel_m1, sel_v).to_array();
+            let best_errs = err0.min(err1).to_array();
 
-            let mut sel = f2i(((r - block_r[0] as i32) * dr
-                + (g - block_g[0] as i32) * dg
-                + (b - block_b[0] as i32) * db) as f32
-                * f
-                + 0.5f32);
-            sel = clampi(sel, 1, 3);
-
-            let err0 = (squarei(block(&block_r, sel - 1) - r)
-                + squarei(block(&block_g, sel - 1) - g)
-                + squarei(block(&block_b, sel - 1) - b)) as u32;
-            let err1 = (squarei(block(&block_r, sel) - r)
-                + squarei(block(&block_g, sel) - g)
-                + squarei(block(&block_b, sel) - b)) as u32;
-
-            let mut best_sel = sel;
-            let mut best_err = err1;
-            if err0 == err1 {
-                // Prefer non-interpolation
-                if best_sel - 1 == 0 {
-                    best_sel = 0;
+            for lane in 0..4 {
+                total_err = total_err.wrapping_add(best_errs[lane] as u32);
+                if total_err >= cur_err {
+                    return total_err;
                 }
-            } else if err0 < best_err {
-                best_sel = sel - 1;
-                best_err = err0;
+                sels[base + lane] = best_sels[lane] as u8;
             }
-
-            total_err = total_err.wrapping_add(best_err);
-
-            if total_err >= cur_err {
-                break;
-            }
-
-            sels[i] = best_sel as u8;
         }
         total_err
     }
@@ -1174,40 +1455,65 @@ impl Rgbcx {
         let [block_r, block_g, block_b] = self.bc1_get_block_colors4(
             lr as u32, lg as u32, lb as u32, hr as u32, hg as u32, hb as u32,
         );
+        let v_br = block_r.map(|v| I4::splat(v as i32));
+        let v_bg = block_g.map(|v| I4::splat(v as i32));
+        let v_bb = block_b.map(|v| I4::splat(v as i32));
+        let v_zero = I4::splat(0);
+        let v_one = I4::splat(1);
 
         let mut total_err = 0u32;
 
-        for i in 0..16 {
-            let (r, g, b) = (
-                i32::from(pixels[i][0]),
-                i32::from(pixels[i][1]),
-                i32::from(pixels[i][2]),
-            );
+        for row in 0..4 {
+            let base = row * 4;
+            let r = I4::from_array([
+                i32::from(pixels[base][0]),
+                i32::from(pixels[base + 1][0]),
+                i32::from(pixels[base + 2][0]),
+                i32::from(pixels[base + 3][0]),
+            ]);
+            let g = I4::from_array([
+                i32::from(pixels[base][1]),
+                i32::from(pixels[base + 1][1]),
+                i32::from(pixels[base + 2][1]),
+                i32::from(pixels[base + 3][1]),
+            ]);
+            let b = I4::from_array([
+                i32::from(pixels[base][2]),
+                i32::from(pixels[base + 1][2]),
+                i32::from(pixels[base + 2][2]),
+                i32::from(pixels[base + 3][2]),
+            ]);
 
-            let mut best_err = (squarei(block_r[0] as i32 - r)
-                + squarei(block_g[0] as i32 - g)
-                + squarei(block_b[0] as i32 - b)) as u32;
-            let mut best_sel = 0u8;
+            let dr0 = v_br[0].sub(r);
+            let dg0 = v_bg[0].sub(g);
+            let db0 = v_bb[0].sub(b);
+            let mut best_err = dr0.mul(dr0).add(dg0.mul(dg0)).add(db0.mul(db0));
+            let mut best_sel = v_zero;
 
-            let mut j = 1;
-            while j < 4 && best_err != 0 {
-                let err = (squarei(block_r[j] as i32 - r)
-                    + squarei(block_g[j] as i32 - g)
-                    + squarei(block_b[j] as i32 - b)) as u32;
-                if err < best_err || (err == best_err && j == 3) {
-                    best_err = err;
-                    best_sel = j as u8;
+            for j in 1..4 {
+                let dr = v_br[j].sub(r);
+                let dg = v_bg[j].sub(g);
+                let db = v_bb[j].sub(b);
+                let err = dr.mul(dr).add(dg.mul(dg)).add(db.mul(db));
+                let better = if j == 3 {
+                    err.where_less_eq(best_err, v_one, v_zero)
+                        .bitand(v_zero.where_less(best_err, v_one, v_zero))
+                } else {
+                    err.where_less(best_err, v_one, v_zero)
+                };
+                best_err = better.select_i4(err, best_err);
+                best_sel = better.select_i4(I4::splat(j as i32), best_sel);
+            }
+
+            let err_arr = best_err.to_array();
+            let sel_arr = best_sel.to_array();
+            for lane in 0..4 {
+                total_err = total_err.wrapping_add(err_arr[lane] as u32);
+                if total_err >= cur_err {
+                    return total_err;
                 }
-                j += 1;
+                sels[base + lane] = sel_arr[lane] as u8;
             }
-
-            total_err = total_err.wrapping_add(best_err);
-
-            if total_err >= cur_err {
-                break;
-            }
-
-            sels[i] = best_sel;
         }
         total_err
     }
@@ -1234,18 +1540,32 @@ impl Rgbcx {
             );
 
             let mut err = 0u32;
-            for i in 0..16 {
-                let (r, g, b) = (
-                    i32::from(pixels[i][0]),
-                    i32::from(pixels[i][1]),
-                    i32::from(pixels[i][2]),
-                );
-                let sel = usize::from(forced[i]) & 3;
-                err = err.wrapping_add(
-                    (squarei(block_r[sel] as i32 - r)
-                        + squarei(block_g[sel] as i32 - g)
-                        + squarei(block_b[sel] as i32 - b)) as u32,
-                );
+            for row in 0..4 {
+                let base = row * 4;
+                let s0 = usize::from(forced[base]) & 3;
+                let s1 = usize::from(forced[base + 1]) & 3;
+                let s2 = usize::from(forced[base + 2]) & 3;
+                let s3 = usize::from(forced[base + 3]) & 3;
+                let dr = I4::from_array([
+                    block_r[s0] as i32 - i32::from(pixels[base][0]),
+                    block_r[s1] as i32 - i32::from(pixels[base + 1][0]),
+                    block_r[s2] as i32 - i32::from(pixels[base + 2][0]),
+                    block_r[s3] as i32 - i32::from(pixels[base + 3][0]),
+                ]);
+                let dg = I4::from_array([
+                    block_g[s0] as i32 - i32::from(pixels[base][1]),
+                    block_g[s1] as i32 - i32::from(pixels[base + 1][1]),
+                    block_g[s2] as i32 - i32::from(pixels[base + 2][1]),
+                    block_g[s3] as i32 - i32::from(pixels[base + 3][1]),
+                ]);
+                let db = I4::from_array([
+                    block_b[s0] as i32 - i32::from(pixels[base][2]),
+                    block_b[s1] as i32 - i32::from(pixels[base + 1][2]),
+                    block_b[s2] as i32 - i32::from(pixels[base + 2][2]),
+                    block_b[s3] as i32 - i32::from(pixels[base + 3][2]),
+                ]);
+                let row_err = dr.mul(dr).add(dg.mul(dg)).add(db.mul(db)).sum() as u32;
+                err = err.wrapping_add(row_err);
             }
             err
         } else if flags & ENCODE_BC1_USE_FASTER_MSE_EVAL != 0 {
@@ -1281,62 +1601,87 @@ impl Rgbcx {
         if let Some(forced) = force_selectors {
             *sels = *forced;
 
-            for i in 0..16 {
-                let (r, g, b) = (
-                    i32::from(pixels[i][0]),
-                    i32::from(pixels[i][1]),
-                    i32::from(pixels[i][2]),
-                );
-                let sel = usize::from(forced[i]) & 3;
-                total_err = total_err.wrapping_add(
-                    (squarei(block_r[sel] as i32 - r)
-                        + squarei(block_g[sel] as i32 - g)
-                        + squarei(block_b[sel] as i32 - b)) as u32,
-                );
+            for row in 0..4 {
+                let base = row * 4;
+                let s0 = usize::from(forced[base]) & 3;
+                let s1 = usize::from(forced[base + 1]) & 3;
+                let s2 = usize::from(forced[base + 2]) & 3;
+                let s3 = usize::from(forced[base + 3]) & 3;
+                let dr = I4::from_array([
+                    block_r[s0] as i32 - i32::from(pixels[base][0]),
+                    block_r[s1] as i32 - i32::from(pixels[base + 1][0]),
+                    block_r[s2] as i32 - i32::from(pixels[base + 2][0]),
+                    block_r[s3] as i32 - i32::from(pixels[base + 3][0]),
+                ]);
+                let dg = I4::from_array([
+                    block_g[s0] as i32 - i32::from(pixels[base][1]),
+                    block_g[s1] as i32 - i32::from(pixels[base + 1][1]),
+                    block_g[s2] as i32 - i32::from(pixels[base + 2][1]),
+                    block_g[s3] as i32 - i32::from(pixels[base + 3][1]),
+                ]);
+                let db = I4::from_array([
+                    block_b[s0] as i32 - i32::from(pixels[base][2]),
+                    block_b[s1] as i32 - i32::from(pixels[base + 1][2]),
+                    block_b[s2] as i32 - i32::from(pixels[base + 2][2]),
+                    block_b[s3] as i32 - i32::from(pixels[base + 3][2]),
+                ]);
+                let row_err = dr.mul(dr).add(dg.mul(dg)).add(db.mul(db)).sum() as u32;
+                total_err = total_err.wrapping_add(row_err);
             }
         } else {
-            for i in 0..16 {
-                let (r, g, b) = (
-                    i32::from(pixels[i][0]),
-                    i32::from(pixels[i][1]),
-                    i32::from(pixels[i][2]),
-                );
+            let v_br = block_r.map(|v| I4::splat(v as i32));
+            let v_bg = block_g.map(|v| I4::splat(v as i32));
+            let v_bb = block_b.map(|v| I4::splat(v as i32));
+            let v_zero = I4::splat(0);
+            let v_one = I4::splat(1);
+            let color_limit = if use_black { 4 } else { 3 };
 
-                let mut best_err = (squarei(block_r[0] as i32 - r)
-                    + squarei(block_g[0] as i32 - g)
-                    + squarei(block_b[0] as i32 - b)) as u32;
-                let mut best_sel = 0u8;
+            for row in 0..4 {
+                let base = row * 4;
+                let r = I4::from_array([
+                    i32::from(pixels[base][0]),
+                    i32::from(pixels[base + 1][0]),
+                    i32::from(pixels[base + 2][0]),
+                    i32::from(pixels[base + 3][0]),
+                ]);
+                let g = I4::from_array([
+                    i32::from(pixels[base][1]),
+                    i32::from(pixels[base + 1][1]),
+                    i32::from(pixels[base + 2][1]),
+                    i32::from(pixels[base + 3][1]),
+                ]);
+                let b = I4::from_array([
+                    i32::from(pixels[base][2]),
+                    i32::from(pixels[base + 1][2]),
+                    i32::from(pixels[base + 2][2]),
+                    i32::from(pixels[base + 3][2]),
+                ]);
 
-                let err1 = (squarei(block_r[1] as i32 - r)
-                    + squarei(block_g[1] as i32 - g)
-                    + squarei(block_b[1] as i32 - b)) as u32;
-                if err1 < best_err {
-                    best_err = err1;
-                    best_sel = 1;
+                let dr0 = v_br[0].sub(r);
+                let dg0 = v_bg[0].sub(g);
+                let db0 = v_bb[0].sub(b);
+                let mut best_err = dr0.mul(dr0).add(dg0.mul(dg0)).add(db0.mul(db0));
+                let mut best_sel = v_zero;
+
+                for j in 1..color_limit {
+                    let dr = v_br[j].sub(r);
+                    let dg = v_bg[j].sub(g);
+                    let db = v_bb[j].sub(b);
+                    let err = dr.mul(dr).add(dg.mul(dg)).add(db.mul(db));
+                    let better = err.where_less(best_err, v_one, v_zero);
+                    best_err = better.select_i4(err, best_err);
+                    best_sel = better.select_i4(I4::splat(j as i32), best_sel);
                 }
 
-                let err2 = (squarei(block_r[2] as i32 - r)
-                    + squarei(block_g[2] as i32 - g)
-                    + squarei(block_b[2] as i32 - b)) as u32;
-                if err2 < best_err {
-                    best_err = err2;
-                    best_sel = 2;
-                }
-
-                if use_black {
-                    let err3 = (squarei(r) + squarei(g) + squarei(b)) as u32;
-                    if err3 < best_err {
-                        best_err = err3;
-                        best_sel = 3;
+                let err_arr = best_err.to_array();
+                let sel_arr = best_sel.to_array();
+                for lane in 0..4 {
+                    total_err = total_err.wrapping_add(err_arr[lane] as u32);
+                    if total_err >= cur_err {
+                        return total_err;
                     }
+                    sels[base + lane] = sel_arr[lane] as u8;
                 }
-
-                total_err = total_err.wrapping_add(best_err);
-                if total_err >= cur_err {
-                    return total_err;
-                }
-
-                sels[i] = best_sel;
             }
         }
 
@@ -2119,11 +2464,11 @@ impl Rgbcx {
             }
 
             if icov_xz < 0 {
-                std::mem::swap(&mut l[0], &mut h[0]);
+                core::mem::swap(&mut l[0], &mut h[0]);
             }
 
             if icov_yz < 0 {
-                std::mem::swap(&mut l[1], &mut h[1]);
+                core::mem::swap(&mut l[1], &mut h[1]);
             }
 
             precise_round_565(&l, &h)
@@ -2165,11 +2510,11 @@ impl Rgbcx {
             let (mut x0, mut y0, mut x1, mut y1) = (min[0], min[1], max[0], max[1]);
 
             if icov_xz < 0 {
-                std::mem::swap(&mut x0, &mut x1);
+                core::mem::swap(&mut x0, &mut x1);
             }
 
             if icov_yz < 0 {
-                std::mem::swap(&mut y0, &mut y1);
+                core::mem::swap(&mut y0, &mut y1);
             }
 
             [
@@ -3113,10 +3458,10 @@ impl Rgbcx {
                     h[c] = clampf(h[c] - inset, 0.0, 1.0);
                 }
                 if icov[2] < 0 {
-                    std::mem::swap(&mut l[0], &mut h[0]);
+                    core::mem::swap(&mut l[0], &mut h[0]);
                 }
                 if icov[4] < 0 {
-                    std::mem::swap(&mut l[1], &mut h[1]);
+                    core::mem::swap(&mut l[1], &mut h[1]);
                 }
                 let bbox_cand = precise_round_565(&l, &h);
                 evaluate_candidate(bbox_cand, &mut best_err, &mut best_endpts, &mut best_sels);
@@ -3379,6 +3724,7 @@ fn bc4_get_block_values(l: u32, h: u32) -> [u8; 8] {
 /// # Panics
 ///
 /// Panics if `stride * 15` overflows `usize` or `pixels.len() <= stride * 15`.
+#[allow(clippy::too_many_lines)]
 pub fn encode_bc4_hq(
     dst: &mut [u8; 8],
     pixels: &[u8],
@@ -3419,6 +3765,17 @@ pub fn encode_bc4_hq(
     *dst = [0; 8];
     let mut best_err = u32::MAX;
     let search_rad = search_rad.min(255) as i32;
+    let pix_v: [I4; 4] = core::array::from_fn(|row| {
+        let base = row * 4;
+        I4::from_array([
+            value(base) as i32,
+            value(base + 1) as i32,
+            value(base + 2) as i32,
+            value(base + 3) as i32,
+        ])
+    });
+    let v_zero = I4::splat(0);
+    let v_one = I4::splat(1);
 
     for mode in 0..2 {
         if mode_flag & (1 << mode) == 0 {
@@ -3456,32 +3813,40 @@ pub fn encode_bc4_hq(
                 if let Some(forced) = force_selectors {
                     trial_sels = *forced;
 
-                    for i in 0..16 {
-                        trial_err = trial_err.wrapping_add(squarei(
-                            i32::from(block_vals[usize::from(forced[i]) & 7]) - value(i) as i32,
-                        ) as u32);
+                    for (row, &pv) in pix_v.iter().enumerate() {
+                        let base = row * 4;
+                        let bv = I4::from_array([
+                            i32::from(block_vals[usize::from(forced[base]) & 7]),
+                            i32::from(block_vals[usize::from(forced[base + 1]) & 7]),
+                            i32::from(block_vals[usize::from(forced[base + 2]) & 7]),
+                            i32::from(block_vals[usize::from(forced[base + 3]) & 7]),
+                        ]);
+                        let d = bv.sub(pv);
+                        trial_err = trial_err.wrapping_add(d.mul(d).sum() as u32);
                     }
                 } else {
-                    for i in 0..16 {
-                        let mut best_index_err = u32::MAX;
-                        let mut best_index = 0usize;
-                        for j in 0..8 {
-                            let err = squarei(i32::from(block_vals[j]) - value(i) as i32) as u32;
-                            if err < best_index_err {
-                                best_index_err = err;
-                                best_index = j;
-                                if err == 0 {
-                                    break;
-                                }
+                    let v_bvals = block_vals.map(|v| I4::splat(i32::from(v)));
+                    'rows: for (row, &pv) in pix_v.iter().enumerate() {
+                        let base = row * 4;
+                        let d0 = v_bvals[0].sub(pv);
+                        let mut best_index_err = d0.mul(d0);
+                        let mut best_index = v_zero;
+                        for j in 1..8 {
+                            let d = v_bvals[j].sub(pv);
+                            let err = d.mul(d);
+                            let better = err.where_less(best_index_err, v_one, v_zero);
+                            best_index_err = better.select_i4(err, best_index_err);
+                            best_index = better.select_i4(I4::splat(j as i32), best_index);
+                        }
+                        let err_arr = best_index_err.to_array();
+                        let idx_arr = best_index.to_array();
+                        for lane in 0..4 {
+                            trial_err = trial_err.wrapping_add(err_arr[lane] as u32);
+                            if trial_err >= best_err {
+                                break 'rows;
                             }
+                            trial_sels[base + lane] = idx_arr[lane] as u8;
                         }
-
-                        trial_err = trial_err.wrapping_add(best_index_err);
-                        if trial_err >= best_err {
-                            break;
-                        }
-
-                        trial_sels[i] = best_index as u8;
                     }
                 }
 
@@ -3779,24 +4144,34 @@ fn bc4s_pack_best_selectors(
     stride: usize,
 ) -> u32 {
     let vals = bc4s_get_block_values(r0, r1);
+    let v_vals = vals.map(|v| I4::splat(i32::from(v)));
+    let v_zero = I4::splat(0);
+    let v_one = I4::splat(1);
     let mut sel_bits = 0u64;
     let mut total_err = 0u32;
-    for i in 0..16 {
-        let p = i32::from(pixels[i * stride]);
-        let mut best_err = u32::MAX;
-        let mut best_idx = 0u64;
-        for (j, &val) in vals.iter().enumerate() {
-            let err = squarei(i32::from(val) - p) as u32;
-            if err < best_err {
-                best_err = err;
-                best_idx = j as u64;
-                if err == 0 {
-                    break;
-                }
-            }
+    for row in 0..4 {
+        let base = row * 4;
+        let pv = I4::from_array([
+            i32::from(pixels[base * stride]),
+            i32::from(pixels[(base + 1) * stride]),
+            i32::from(pixels[(base + 2) * stride]),
+            i32::from(pixels[(base + 3) * stride]),
+        ]);
+        let d0 = v_vals[0].sub(pv);
+        let mut best_err = d0.mul(d0);
+        let mut best_idx = v_zero;
+        for j in 1..8 {
+            let d = v_vals[j].sub(pv);
+            let err = d.mul(d);
+            let better = err.where_less(best_err, v_one, v_zero);
+            best_err = better.select_i4(err, best_err);
+            best_idx = better.select_i4(I4::splat(j as i32), best_idx);
         }
-        total_err = total_err.wrapping_add(best_err);
-        sel_bits |= best_idx << (i * 3);
+        total_err = total_err.wrapping_add(best_err.sum() as u32);
+        let idx_arr = best_idx.to_array();
+        for lane in 0..4 {
+            sel_bits |= (idx_arr[lane] as u64) << ((base + lane) * 3);
+        }
     }
     dst[0] = r0 as u8;
     dst[1] = r1 as u8;
@@ -3958,6 +4333,17 @@ pub fn encode_bc4s_hq(
     *dst = [0; 8];
     let mut best_err = u32::MAX;
     let search_rad = search_rad.min(255) as i32;
+    let pix_v: [I4; 4] = core::array::from_fn(|row| {
+        let base = row * 4;
+        I4::from_array([
+            i32::from(value(base)),
+            i32::from(value(base + 1)),
+            i32::from(value(base + 2)),
+            i32::from(value(base + 3)),
+        ])
+    });
+    let v_zero = I4::splat(0);
+    let v_one = I4::splat(1);
 
     let min_clamped = i32::from(min_val.max(-127));
     let max_clamped = i32::from(max_val.max(-127));
@@ -4027,33 +4413,40 @@ pub fn encode_bc4s_hq(
                     let mut trial_sels = [0u8; 16];
                     if let Some(forced) = force_selectors {
                         trial_sels = *forced;
-                        for i in 0..16 {
-                            trial_err = trial_err.wrapping_add(squarei(
-                                i32::from(block_vals[usize::from(forced[i]) & 7])
-                                    - i32::from(value(i)),
-                            )
-                                as u32);
+                        for (row, &pv) in pix_v.iter().enumerate() {
+                            let base = row * 4;
+                            let bv = I4::from_array([
+                                i32::from(block_vals[usize::from(forced[base]) & 7]),
+                                i32::from(block_vals[usize::from(forced[base + 1]) & 7]),
+                                i32::from(block_vals[usize::from(forced[base + 2]) & 7]),
+                                i32::from(block_vals[usize::from(forced[base + 3]) & 7]),
+                            ]);
+                            let d = bv.sub(pv);
+                            trial_err = trial_err.wrapping_add(d.mul(d).sum() as u32);
                         }
                     } else {
-                        for i in 0..16 {
-                            let p = i32::from(value(i));
-                            let mut best_index_err = u32::MAX;
-                            let mut best_index = 0usize;
-                            for (j, &bv) in block_vals.iter().enumerate() {
-                                let err = squarei(i32::from(bv) - p) as u32;
-                                if err < best_index_err {
-                                    best_index_err = err;
-                                    best_index = j;
-                                    if err == 0 {
-                                        break;
-                                    }
+                        let v_bvals = block_vals.map(|v| I4::splat(i32::from(v)));
+                        'rows: for (row, &pv) in pix_v.iter().enumerate() {
+                            let base = row * 4;
+                            let d0 = v_bvals[0].sub(pv);
+                            let mut best_index_err = d0.mul(d0);
+                            let mut best_index = v_zero;
+                            for j in 1..8 {
+                                let d = v_bvals[j].sub(pv);
+                                let err = d.mul(d);
+                                let better = err.where_less(best_index_err, v_one, v_zero);
+                                best_index_err = better.select_i4(err, best_index_err);
+                                best_index = better.select_i4(I4::splat(j as i32), best_index);
+                            }
+                            let err_arr = best_index_err.to_array();
+                            let idx_arr = best_index.to_array();
+                            for lane in 0..4 {
+                                trial_err = trial_err.wrapping_add(err_arr[lane] as u32);
+                                if trial_err >= best_err {
+                                    break 'rows;
                                 }
+                                trial_sels[base + lane] = idx_arr[lane] as u8;
                             }
-                            trial_err = trial_err.wrapping_add(best_index_err);
-                            if trial_err >= best_err {
-                                break;
-                            }
-                            trial_sels[i] = best_index as u8;
                         }
                     }
 
@@ -4141,6 +4534,432 @@ pub fn encode_bc5s_hq(
         alpha_modes,
         None,
     );
+}
+
+#[inline]
+fn normal_stride_2chan(len: usize, chan0: usize, chan1: usize) -> usize {
+    let max_chan = chan0.max(chan1);
+    if max_chan.checked_add(60).is_some_and(|last| len > last) {
+        4
+    } else if max_chan < 2 && len == 32 {
+        2
+    } else {
+        4
+    }
+}
+
+#[inline]
+fn pack_bc5_half(dst: &mut [u8; 8], e0: u8, e1: u8, sels: &[u8; 16]) {
+    let mut sel_bits = 0u64;
+    for (i, &s) in sels.iter().enumerate() {
+        sel_bits |= u64::from(s & 7) << (i * 3);
+    }
+    dst[0] = e0;
+    dst[1] = e1;
+    dst[2..].copy_from_slice(&sel_bits.to_le_bytes()[..6]);
+}
+
+#[inline]
+fn eval_bc5_normal_pair(
+    nx_pal: &[f32; 8],
+    ny_pal: &[f32; 8],
+    tx_v: &[F4; 4],
+    ty_v: &[F4; 4],
+    tz_v: &[F4; 4],
+    best_total_err: f32,
+) -> Option<(f32, [u8; 16], [u8; 16])> {
+    let mut pal_nx = [0.0f32; 64];
+    let mut pal_ny = [0.0f32; 64];
+    let mut pal_nz = [0.0f32; 64];
+    for sy in 0..8 {
+        let ny = ny_pal[sy];
+        let ny2 = ny * ny;
+        for sx in 0..8 {
+            let nx = nx_pal[sx];
+            let idx = (sy << 3) | sx;
+            pal_nx[idx] = nx;
+            pal_ny[idx] = ny;
+            pal_nz[idx] = fmath::sqrtf((1.0 - nx * nx - ny2).max(0.0));
+        }
+    }
+
+    let v_zero = I4::splat(0);
+    let v_one = I4::splat(1);
+    let mut total_err = 0.0f32;
+    let mut sels_x = [0u8; 16];
+    let mut sels_y = [0u8; 16];
+
+    for g in 0..4 {
+        let tx = tx_v[g];
+        let ty = ty_v[g];
+        let tz = tz_v[g];
+
+        let dx0 = F4::splat(pal_nx[0]).sub(tx);
+        let dy0 = F4::splat(pal_ny[0]).sub(ty);
+        let dz0 = F4::splat(pal_nz[0]).sub(tz);
+        let mut best_err = dx0.mul(dx0).add(dy0.mul(dy0)).add(dz0.mul(dz0));
+        let mut best_idx = v_zero;
+
+        for idx in 1..64 {
+            let dx = F4::splat(pal_nx[idx]).sub(tx);
+            let dy = F4::splat(pal_ny[idx]).sub(ty);
+            let dz = F4::splat(pal_nz[idx]).sub(tz);
+            let err = dx.mul(dx).add(dy.mul(dy)).add(dz.mul(dz));
+            let better = err.where_less(best_err, v_one, v_zero);
+            best_err = better.select_f4(err, best_err);
+            best_idx = better.select_i4(I4::splat(idx as i32), best_idx);
+        }
+
+        total_err += best_err.sum_ordered();
+        if total_err >= best_total_err {
+            return None;
+        }
+        let idx_arr = best_idx.to_array();
+        let base = g * 4;
+        for lane in 0..4 {
+            let pair = idx_arr[lane] as u8;
+            sels_x[base + lane] = pair & 7;
+            sels_y[base + lane] = (pair >> 3) & 7;
+        }
+    }
+
+    Some((total_err, sels_x, sels_y))
+}
+
+/// Encodes a 4x4 tangent-space normal-map block into unsigned `BC5_UNORM` (`RGTC2_UNORM`),
+/// refining candidate X/Y endpoint pairs and selecting 3-bit X/Y indices jointly per pixel to
+/// minimize the reconstructed 3D unit-normal squared chordal error
+/// `(nx - tx)^2 + (ny - ty)^2 + (nz - tz)^2`, where `nz = sqrt(max(0.0, 1.0 - nx^2 - ny^2))`.
+///
+/// `pixels` may be either 16 RGBA texels (`len >= 64`, stride 4) or, when `chan0 < 2` and
+/// `chan1 < 2`, 16 tightly packed RG texels (`len == 32`, stride 2).
+///
+/// # Panics
+///
+/// Panics if `pixels` is too short to hold 16 texels containing both `chan0` and `chan1`.
+#[allow(clippy::too_many_lines)]
+pub fn encode_bc5_normal(block: &mut [u8; 16], pixels: &[u8], chan0: usize, chan1: usize) {
+    let stride = normal_stride_2chan(pixels.len(), chan0, chan1);
+    check_strided_2chan_16(pixels.len(), chan0, chan1, stride);
+
+    let mut tx_arr = [0.0f32; 16];
+    let mut ty_arr = [0.0f32; 16];
+    let mut tz_arr = [0.0f32; 16];
+    let mut solid = true;
+    let first_x = pixels[chan0];
+    let first_y = pixels[chan1];
+    for i in 0..16 {
+        let px = pixels[chan0 + i * stride];
+        let py = pixels[chan1 + i * stride];
+        solid &= px == first_x && py == first_y;
+        let tx = f32::from(px) * (2.0 / 255.0) - 1.0;
+        let ty = f32::from(py) * (2.0 / 255.0) - 1.0;
+        tx_arr[i] = tx;
+        ty_arr[i] = ty;
+        tz_arr[i] = fmath::sqrtf((1.0 - tx * tx - ty * ty).max(0.0));
+    }
+
+    let tx_v: [F4; 4] = core::array::from_fn(|g| {
+        let b = g * 4;
+        F4::from_array([tx_arr[b], tx_arr[b + 1], tx_arr[b + 2], tx_arr[b + 3]])
+    });
+    let ty_v: [F4; 4] = core::array::from_fn(|g| {
+        let b = g * 4;
+        F4::from_array([ty_arr[b], ty_arr[b + 1], ty_arr[b + 2], ty_arr[b + 3]])
+    });
+    let tz_v: [F4; 4] = core::array::from_fn(|g| {
+        let b = g * 4;
+        F4::from_array([tz_arr[b], tz_arr[b + 1], tz_arr[b + 2], tz_arr[b + 3]])
+    });
+
+    let unorm_pal = |e0: u8, e1: u8| -> [f32; 8] {
+        bc4_get_block_values(u32::from(e0), u32::from(e1))
+            .map(|v| f32::from(v) * (2.0 / 255.0) - 1.0)
+    };
+
+    // Seed from both fast min/max BC4 and HQ MSE BC4.
+    let mut fast_blk = [0u8; 16];
+    encode_bc5(&mut fast_blk, pixels, chan0, chan1, stride);
+    let mut hq_blk = [0u8; 16];
+    encode_bc5_hq(
+        &mut hq_blk,
+        pixels,
+        chan0,
+        chan1,
+        stride,
+        BC4_DEFAULT_SEARCH_RAD,
+        BC4_USE_ALL_MODES,
+    );
+
+    let mut best_ep_x = [hq_blk[0], hq_blk[1]];
+    let mut best_ep_y = [hq_blk[8], hq_blk[9]];
+    let (mut best_err, mut best_sx, mut best_sy) = eval_bc5_normal_pair(
+        &unorm_pal(best_ep_x[0], best_ep_x[1]),
+        &unorm_pal(best_ep_y[0], best_ep_y[1]),
+        &tx_v,
+        &ty_v,
+        &tz_v,
+        f32::INFINITY,
+    )
+    .expect("initial evaluation is finite");
+
+    let fast_ep_x = [fast_blk[0], fast_blk[1]];
+    let fast_ep_y = [fast_blk[8], fast_blk[9]];
+    if (fast_ep_x != best_ep_x || fast_ep_y != best_ep_y)
+        && let Some((err, sx, sy)) = eval_bc5_normal_pair(
+            &unorm_pal(fast_ep_x[0], fast_ep_x[1]),
+            &unorm_pal(fast_ep_y[0], fast_ep_y[1]),
+            &tx_v,
+            &ty_v,
+            &tz_v,
+            best_err,
+        )
+    {
+        best_err = err;
+        best_ep_x = fast_ep_x;
+        best_ep_y = fast_ep_y;
+        best_sx = sx;
+        best_sy = sy;
+    }
+
+    if !solid && best_err > 0.0 {
+        for _pass in 0..2 {
+            let mut improved = false;
+            let base_x = best_ep_x;
+            let cur_ny = unorm_pal(best_ep_y[0], best_ep_y[1]);
+            for d0 in -2i32..=2 {
+                for d1 in -2i32..=2 {
+                    if d0 == 0 && d1 == 0 {
+                        continue;
+                    }
+                    let cx0 = clampi(i32::from(base_x[0]) + d0, 0, 255) as u8;
+                    let cx1 = clampi(i32::from(base_x[1]) + d1, 0, 255) as u8;
+                    if [cx0, cx1] == best_ep_x {
+                        continue;
+                    }
+                    if let Some((err, sx, sy)) = eval_bc5_normal_pair(
+                        &unorm_pal(cx0, cx1),
+                        &cur_ny,
+                        &tx_v,
+                        &ty_v,
+                        &tz_v,
+                        best_err,
+                    ) {
+                        best_err = err;
+                        best_ep_x = [cx0, cx1];
+                        best_sx = sx;
+                        best_sy = sy;
+                        improved = true;
+                    }
+                }
+            }
+
+            let base_y = best_ep_y;
+            let cur_nx = unorm_pal(best_ep_x[0], best_ep_x[1]);
+            for d0 in -2i32..=2 {
+                for d1 in -2i32..=2 {
+                    if d0 == 0 && d1 == 0 {
+                        continue;
+                    }
+                    let cy0 = clampi(i32::from(base_y[0]) + d0, 0, 255) as u8;
+                    let cy1 = clampi(i32::from(base_y[1]) + d1, 0, 255) as u8;
+                    if [cy0, cy1] == best_ep_y {
+                        continue;
+                    }
+                    if let Some((err, sx, sy)) = eval_bc5_normal_pair(
+                        &cur_nx,
+                        &unorm_pal(cy0, cy1),
+                        &tx_v,
+                        &ty_v,
+                        &tz_v,
+                        best_err,
+                    ) {
+                        best_err = err;
+                        best_ep_y = [cy0, cy1];
+                        best_sx = sx;
+                        best_sy = sy;
+                        improved = true;
+                    }
+                }
+            }
+
+            if !improved || best_err == 0.0 {
+                break;
+            }
+        }
+    }
+
+    let (first, second) = halves_mut(block);
+    pack_bc5_half(first, best_ep_x[0], best_ep_x[1], &best_sx);
+    pack_bc5_half(second, best_ep_y[0], best_ep_y[1], &best_sy);
+}
+
+/// Encodes a 4x4 signed tangent-space normal-map block (`i8` in `[-128, 127]`) into `BC5_SNORM`
+/// (`RGTC2_SNORM`), refining X/Y endpoint pairs and selecting 3-bit X/Y selectors jointly per
+/// pixel to minimize 3D unit-normal squared chordal error
+/// `(nx - tx)^2 + (ny - ty)^2 + (nz - tz)^2`, where `nz = sqrt(max(0.0, 1.0 - nx^2 - ny^2))`.
+///
+/// `pixels` may be either 16 4-channel signed texels (`len >= 64`, stride 4) or, when
+/// `chan0 < 2` and `chan1 < 2`, 16 tightly packed 2-channel signed texels (`len == 32`,
+/// stride 2).
+///
+/// # Panics
+///
+/// Panics if `pixels` is too short to hold 16 texels containing both `chan0` and `chan1`.
+#[allow(clippy::too_many_lines)]
+pub fn encode_bc5s_normal(block: &mut [u8; 16], pixels: &[i8], chan0: usize, chan1: usize) {
+    let stride = normal_stride_2chan(pixels.len(), chan0, chan1);
+    check_strided_2chan_16(pixels.len(), chan0, chan1, stride);
+
+    let snorm_to_f32 = |v: i8| f32::from(v.max(-127)) * (1.0 / 127.0);
+
+    let mut tx_arr = [0.0f32; 16];
+    let mut ty_arr = [0.0f32; 16];
+    let mut tz_arr = [0.0f32; 16];
+    let mut solid = true;
+    let first_x = pixels[chan0];
+    let first_y = pixels[chan1];
+    for i in 0..16 {
+        let px = pixels[chan0 + i * stride];
+        let py = pixels[chan1 + i * stride];
+        solid &= px == first_x && py == first_y;
+        let tx = snorm_to_f32(px);
+        let ty = snorm_to_f32(py);
+        tx_arr[i] = tx;
+        ty_arr[i] = ty;
+        tz_arr[i] = fmath::sqrtf((1.0 - tx * tx - ty * ty).max(0.0));
+    }
+
+    let tx_v: [F4; 4] = core::array::from_fn(|g| {
+        let b = g * 4;
+        F4::from_array([tx_arr[b], tx_arr[b + 1], tx_arr[b + 2], tx_arr[b + 3]])
+    });
+    let ty_v: [F4; 4] = core::array::from_fn(|g| {
+        let b = g * 4;
+        F4::from_array([ty_arr[b], ty_arr[b + 1], ty_arr[b + 2], ty_arr[b + 3]])
+    });
+    let tz_v: [F4; 4] = core::array::from_fn(|g| {
+        let b = g * 4;
+        F4::from_array([tz_arr[b], tz_arr[b + 1], tz_arr[b + 2], tz_arr[b + 3]])
+    });
+
+    let snorm_pal =
+        |e0: i8, e1: i8| -> [f32; 8] { bc4s_get_block_values(e0, e1).map(snorm_to_f32) };
+
+    let mut fast_blk = [0u8; 16];
+    encode_bc5s(&mut fast_blk, pixels, chan0, chan1, stride);
+    let mut hq_blk = [0u8; 16];
+    encode_bc5s_hq(
+        &mut hq_blk,
+        pixels,
+        chan0,
+        chan1,
+        stride,
+        BC4_DEFAULT_SEARCH_RAD,
+        BC4_USE_ALL_MODES,
+    );
+
+    let mut best_ep_x = [hq_blk[0] as i8, hq_blk[1] as i8];
+    let mut best_ep_y = [hq_blk[8] as i8, hq_blk[9] as i8];
+    let (mut best_err, mut best_sx, mut best_sy) = eval_bc5_normal_pair(
+        &snorm_pal(best_ep_x[0], best_ep_x[1]),
+        &snorm_pal(best_ep_y[0], best_ep_y[1]),
+        &tx_v,
+        &ty_v,
+        &tz_v,
+        f32::INFINITY,
+    )
+    .expect("initial evaluation is finite");
+
+    let fast_ep_x = [fast_blk[0] as i8, fast_blk[1] as i8];
+    let fast_ep_y = [fast_blk[8] as i8, fast_blk[9] as i8];
+    if (fast_ep_x != best_ep_x || fast_ep_y != best_ep_y)
+        && let Some((err, sx, sy)) = eval_bc5_normal_pair(
+            &snorm_pal(fast_ep_x[0], fast_ep_x[1]),
+            &snorm_pal(fast_ep_y[0], fast_ep_y[1]),
+            &tx_v,
+            &ty_v,
+            &tz_v,
+            best_err,
+        )
+    {
+        best_err = err;
+        best_ep_x = fast_ep_x;
+        best_ep_y = fast_ep_y;
+        best_sx = sx;
+        best_sy = sy;
+    }
+
+    if !solid && best_err > 0.0 {
+        for _pass in 0..2 {
+            let mut improved = false;
+            let base_x = best_ep_x;
+            let cur_ny = snorm_pal(best_ep_y[0], best_ep_y[1]);
+            for d0 in -2i32..=2 {
+                for d1 in -2i32..=2 {
+                    if d0 == 0 && d1 == 0 {
+                        continue;
+                    }
+                    let cx0 = clampi(i32::from(base_x[0].max(-127)) + d0, -127, 127) as i8;
+                    let cx1 = clampi(i32::from(base_x[1].max(-127)) + d1, -127, 127) as i8;
+                    if [cx0, cx1] == best_ep_x {
+                        continue;
+                    }
+                    if let Some((err, sx, sy)) = eval_bc5_normal_pair(
+                        &snorm_pal(cx0, cx1),
+                        &cur_ny,
+                        &tx_v,
+                        &ty_v,
+                        &tz_v,
+                        best_err,
+                    ) {
+                        best_err = err;
+                        best_ep_x = [cx0, cx1];
+                        best_sx = sx;
+                        best_sy = sy;
+                        improved = true;
+                    }
+                }
+            }
+
+            let base_y = best_ep_y;
+            let cur_nx = snorm_pal(best_ep_x[0], best_ep_x[1]);
+            for d0 in -2i32..=2 {
+                for d1 in -2i32..=2 {
+                    if d0 == 0 && d1 == 0 {
+                        continue;
+                    }
+                    let cy0 = clampi(i32::from(base_y[0].max(-127)) + d0, -127, 127) as i8;
+                    let cy1 = clampi(i32::from(base_y[1].max(-127)) + d1, -127, 127) as i8;
+                    if [cy0, cy1] == best_ep_y {
+                        continue;
+                    }
+                    if let Some((err, sx, sy)) = eval_bc5_normal_pair(
+                        &cur_nx,
+                        &snorm_pal(cy0, cy1),
+                        &tx_v,
+                        &ty_v,
+                        &tz_v,
+                        best_err,
+                    ) {
+                        best_err = err;
+                        best_ep_y = [cy0, cy1];
+                        best_sx = sx;
+                        best_sy = sy;
+                        improved = true;
+                    }
+                }
+            }
+
+            if !improved || best_err == 0.0 {
+                break;
+            }
+        }
+    }
+
+    let (first, second) = halves_mut(block);
+    pack_bc5_half(first, best_ep_x[0] as u8, best_ep_x[1] as u8, &best_sx);
+    pack_bc5_half(second, best_ep_y[0] as u8, best_ep_y[1] as u8, &best_sy);
 }
 
 /// Unpacks a `BC5_SNORM` (`RGTC2_SNORM`) block into two signed `i8` channels of `pixels`.
@@ -4626,6 +5445,74 @@ pub fn encode_bc5s_hq_blocks_on(
     Ok(())
 }
 
+/// Encodes many 16-texel two-channel tangent-space normal blocks to `BC5_UNORM` with
+/// [`encode_bc5_normal`] across all the machine's threads. [`encode_bc5_normal_blocks_on`]
+/// takes the number of threads.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is packed then.
+pub fn encode_bc5_normal_blocks(
+    blocks: &mut [[u8; 16]],
+    pixels: &[[[u8; 2]; 16]],
+) -> Result<(), LengthMismatch> {
+    encode_bc5_normal_blocks_on(0, blocks, pixels)
+}
+
+/// [`encode_bc5_normal_blocks`] on a number of threads: 0 for all the machine has, 1 to stay on
+/// the calling thread.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is packed then.
+pub fn encode_bc5_normal_blocks_on(
+    threads: u32,
+    blocks: &mut [[u8; 16]],
+    pixels: &[[[u8; 2]; 16]],
+) -> Result<(), LengthMismatch> {
+    LengthMismatch::check(blocks.len(), pixels.len())?;
+    parallel::for_each_run(blocks, pixels, threads, |blocks, pixels| {
+        for (block, pixel_block) in blocks.iter_mut().zip(pixels) {
+            encode_bc5_normal(block, pixel_block.as_flattened(), 0, 1);
+        }
+    });
+    Ok(())
+}
+
+/// Encodes many 16-texel signed two-channel tangent-space normal blocks to `BC5_SNORM` with
+/// [`encode_bc5s_normal`] across all the machine's threads. [`encode_bc5s_normal_blocks_on`]
+/// takes the number of threads.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is packed then.
+pub fn encode_bc5s_normal_blocks(
+    blocks: &mut [[u8; 16]],
+    pixels: &[[[i8; 2]; 16]],
+) -> Result<(), LengthMismatch> {
+    encode_bc5s_normal_blocks_on(0, blocks, pixels)
+}
+
+/// [`encode_bc5s_normal_blocks`] on a number of threads: 0 for all the machine has, 1 to stay
+/// on the calling thread.
+///
+/// # Errors
+///
+/// Returns [`LengthMismatch`] if `blocks.len() != pixels.len()`; nothing is packed then.
+pub fn encode_bc5s_normal_blocks_on(
+    threads: u32,
+    blocks: &mut [[u8; 16]],
+    pixels: &[[[i8; 2]; 16]],
+) -> Result<(), LengthMismatch> {
+    LengthMismatch::check(blocks.len(), pixels.len())?;
+    parallel::for_each_run(blocks, pixels, threads, |blocks, pixels| {
+        for (block, pixel_block) in blocks.iter_mut().zip(pixels) {
+            encode_bc5s_normal(block, pixel_block.as_flattened(), 0, 1);
+        }
+    });
+    Ok(())
+}
+
 /// Unpacks many BC1 blocks to sets of 16 RGBA pixels across all the machine's threads,
 /// returning `Ok(true)` if any block used 3-colour punchthrough alpha mode.
 ///
@@ -4655,17 +5542,17 @@ pub fn unpack_bc1_blocks_on(
     mode: Bc1ApproxMode,
 ) -> Result<bool, LengthMismatch> {
     LengthMismatch::check(blocks.len(), pixels.len())?;
-    let any_punchthrough = std::sync::atomic::AtomicBool::new(false);
+    let any_punchthrough = core::sync::atomic::AtomicBool::new(false);
     parallel::for_each_run(pixels, blocks, threads, |pixels, blocks| {
         let mut run_punchthrough = false;
         for (pixel_block, block) in pixels.iter_mut().zip(blocks) {
             run_punchthrough |= unpack_bc1(block, pixel_block, set_alpha, mode);
         }
         if run_punchthrough {
-            any_punchthrough.store(true, std::sync::atomic::Ordering::Relaxed);
+            any_punchthrough.store(true, core::sync::atomic::Ordering::Relaxed);
         }
     });
-    Ok(any_punchthrough.load(std::sync::atomic::Ordering::Relaxed))
+    Ok(any_punchthrough.load(core::sync::atomic::Ordering::Relaxed))
 }
 
 /// Unpacks many BC3 blocks to sets of 16 RGBA pixels across all the machine's threads,
@@ -4695,17 +5582,17 @@ pub fn unpack_bc3_blocks_on(
     mode: Bc1ApproxMode,
 ) -> Result<bool, LengthMismatch> {
     LengthMismatch::check(blocks.len(), pixels.len())?;
-    let all_ok = std::sync::atomic::AtomicBool::new(true);
+    let all_ok = core::sync::atomic::AtomicBool::new(true);
     parallel::for_each_run(pixels, blocks, threads, |pixels, blocks| {
         let mut run_ok = true;
         for (pixel_block, block) in pixels.iter_mut().zip(blocks) {
             run_ok &= unpack_bc3(block, pixel_block, mode);
         }
         if !run_ok {
-            all_ok.store(false, std::sync::atomic::Ordering::Relaxed);
+            all_ok.store(false, core::sync::atomic::Ordering::Relaxed);
         }
     });
-    Ok(all_ok.load(std::sync::atomic::Ordering::Relaxed))
+    Ok(all_ok.load(core::sync::atomic::Ordering::Relaxed))
 }
 
 /// Unpacks many BC4 blocks to 16-texel single-channel arrays across all the machine's threads.

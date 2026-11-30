@@ -1022,7 +1022,7 @@ fn compute_axis(axis: &mut [f32; 4], covar: &[f32; 10], power_iterations: u32) {
                 norm_sq += axis[p] * axis[p];
             }
 
-            let rnorm = 1.0 / norm_sq.sqrt();
+            let rnorm = 1.0 / crate::fmath::sqrtf(norm_sq);
             for p in 0..3 {
                 vec[p] *= rnorm;
             }
@@ -1162,7 +1162,7 @@ fn get_pca_bound(covar: &mut [f32; 10]) -> f32 {
     for p in 0..3 {
         sq_sum += sq(vec[p]);
     }
-    let lambda = sq_sum.sqrt();
+    let lambda = crate::fmath::sqrtf(sq_sum);
 
     let mut bound = covar[0] + covar[4] + covar[7];
     bound -= lambda;
@@ -1189,7 +1189,7 @@ fn block_pca_bound_split(block: &[f32; 64], mask: i32, full_stats: &[f32; 15]) -
     bound += get_pca_bound(&mut covar1);
     bound += get_pca_bound(&mut covar2);
 
-    bound.sqrt() * 256.0
+    crate::fmath::sqrtf(bound) * 256.0
 }
 
 // endpoint quantization

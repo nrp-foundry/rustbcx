@@ -30,14 +30,14 @@ as not compared, and the run fails.
 The image files and the supercompression of `.ktx2` are ports in crates of their own, each
 with its own comparison with its original in its `compare/compare.sh`, its own golden tests,
 and its own record of results in its README:
-[miniz_nrp](https://github.com/OctoKeights/miniz_nrp),
-[zstd_nrp](https://github.com/OctoKeights/zstd_nrp),
-[stb_image_nrp](https://github.com/OctoKeights/stb_image_nrp),
-[stb_image_write_nrp](https://github.com/OctoKeights/stb_image_write_nrp),
-[tinyexr_nrp](https://github.com/OctoKeights/tinyexr_nrp),
-[openexr_nrp](https://github.com/OctoKeights/openexr_nrp),
-[zfp_nrp](https://github.com/OctoKeights/zfp_nrp) and
-[libdeflate_nrp](https://github.com/OctoKeights/libdeflate_nrp).
+[miniz_nrp](https://github.com/nrp-foundry/miniz_nrp),
+[zstd_nrp](https://github.com/nrp-foundry/zstd_nrp),
+[stb_image_nrp](https://github.com/nrp-foundry/stb_image_nrp),
+[stb_image_write_nrp](https://github.com/nrp-foundry/stb_image_write_nrp),
+[tinyexr_nrp](https://github.com/nrp-foundry/tinyexr_nrp),
+[openexr_nrp](https://github.com/nrp-foundry/openexr_nrp),
+[zfp_nrp](https://github.com/nrp-foundry/zfp_nrp) and
+[libdeflate_nrp](https://github.com/nrp-foundry/libdeflate_nrp).
 
 ## Coverage
 

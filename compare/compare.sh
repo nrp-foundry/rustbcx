@@ -42,7 +42,7 @@
 # packs every block twice.
 #
 # The ports of miniz, zstd, stb, tinyexr, zfp, OpenEXR and libdeflate that the crate uses are
-# crates of their own (miniz_nrp and the others, https://github.com/OctoKeights), and each
+# crates of their own (miniz_nrp and the others, https://github.com/nrp-foundry), and each
 # has its own comparison with its original, in its compare/compare.sh.
 #
 # Without the ISPC compiler the bc7e dumps and bc6h_pack are left out, without $BCDEC bc2 and

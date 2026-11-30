@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.9.0
+
+- **Normal maps, alpha coverage and uncompressed formats.** Added 3D unit-normal BC5
+  encoding (`encode_bc5_normal`, `texture::compress_normal_map`), alpha-test coverage
+  preservation for mipmaps (`MipOptions`, `Image::scale_alpha_to_coverage`), uncompressed
+  `Rgba8`, `Srgba8`, `Bgra8`, `Rgba16F`, `R8` and `Rg8` textures, colour-space inspection
+  (`Image::load_with_color_space`), and the `normal_and_cutout` example. Now uses miniz_nrp,
+  stb_image_nrp, stb_image_write_nrp and zstd_nrp 0.4 and tinyexr_nrp 0.5.
+
+- **`#![no_std]` targets checked in CI, and fuzzing.** CI now builds with default features
+  off for `thumbv7em-none-eabihf` and `wasm32-unknown-unknown`. Added `cargo fuzz` targets
+  (`fuzz/`) and a `fuzz_smoke` test, and docs.rs now builds with every feature.
+
+- The repository moved to <https://github.com/nrp-foundry/rustbcx>.
+
 ## 0.8.0
 
 - **Signed `BC4_SNORM` & `BC5_SNORM`, BC1 punchthrough alpha, HDR BC6H RDO and `MipFilter`.**
@@ -83,14 +98,14 @@
   miniz, zstd, stb_image, stb_image_write and tinyexr, with tinyexr's DWA (of OpenEXR), its
   ZFP (of the zfp library) and the libdeflate DWA uses, have moved out of rustbcx into crates
   of their own, each under its original's licence and with its own comparison and tests:
-  [miniz_nrp](https://github.com/OctoKeights/miniz_nrp),
-  [zstd_nrp](https://github.com/OctoKeights/zstd_nrp),
-  [stb_image_nrp](https://github.com/OctoKeights/stb_image_nrp),
-  [stb_image_write_nrp](https://github.com/OctoKeights/stb_image_write_nrp),
-  [tinyexr_nrp](https://github.com/OctoKeights/tinyexr_nrp),
-  [openexr_nrp](https://github.com/OctoKeights/openexr_nrp),
-  [zfp_nrp](https://github.com/OctoKeights/zfp_nrp) and
-  [libdeflate_nrp](https://github.com/OctoKeights/libdeflate_nrp) ("_nrp" for native Rust
+  [miniz_nrp](https://github.com/nrp-foundry/miniz_nrp),
+  [zstd_nrp](https://github.com/nrp-foundry/zstd_nrp),
+  [stb_image_nrp](https://github.com/nrp-foundry/stb_image_nrp),
+  [stb_image_write_nrp](https://github.com/nrp-foundry/stb_image_write_nrp),
+  [tinyexr_nrp](https://github.com/nrp-foundry/tinyexr_nrp),
+  [openexr_nrp](https://github.com/nrp-foundry/openexr_nrp),
+  [zfp_nrp](https://github.com/nrp-foundry/zfp_nrp) and
+  [libdeflate_nrp](https://github.com/nrp-foundry/libdeflate_nrp) ("_nrp" for native Rust
   port). rustbcx depends on them and gives five of them again under their old names, so
   `rustbcx::miniz`, `rustbcx::zstd`, `rustbcx::stb_image`, `rustbcx::stb_image_write` and
   `rustbcx::tinyexr` are as they were. `rustbcx::dwa` and `rustbcx::libdeflate` are gone:
