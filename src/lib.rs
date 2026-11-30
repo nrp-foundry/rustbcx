@@ -26,21 +26,21 @@
 //! under its original's licence, which this crate uses and gives again under their old names:
 //!
 //! - [`miniz`]: zlib and deflate, both ways
-//!   ([miniz_nrp](https://github.com/OctoKeights/miniz_nrp), of Rich Geldreich's
+//!   ([miniz_nrp](https://github.com/nrp-foundry/miniz_nrp), of Rich Geldreich's
 //!   [miniz](https://github.com/richgel999/miniz)).
 //! - [`zstd`]: Zstandard, both ways, at every level of zstd
-//!   ([zstd_nrp](https://github.com/OctoKeights/zstd_nrp), of
+//!   ([zstd_nrp](https://github.com/nrp-foundry/zstd_nrp), of
 //!   [zstd](https://github.com/facebook/zstd)).
 //! - [`stb_image`] and [`stb_image_write`]: `.png`, `.bmp`, `.jpg`, `.tga`, `.psd`, `.gif`,
 //!   `.pgm`, `.ppm` and `.hdr` files to images, and `.png`, `.bmp` and `.jpg` back
-//!   ([stb_image_nrp](https://github.com/OctoKeights/stb_image_nrp) and
-//!   [stb_image_write_nrp](https://github.com/OctoKeights/stb_image_write_nrp), of Sean
+//!   ([stb_image_nrp](https://github.com/nrp-foundry/stb_image_nrp) and
+//!   [stb_image_write_nrp](https://github.com/nrp-foundry/stb_image_write_nrp), of Sean
 //!   Barrett's [stb](https://github.com/nothings/stb)).
 //! - [`tinyexr`]: `.exr` files to halves, floats or integers and back
-//!   ([tinyexr_nrp](https://github.com/OctoKeights/tinyexr_nrp), of Syoyo Fujita's
+//!   ([tinyexr_nrp](https://github.com/nrp-foundry/tinyexr_nrp), of Syoyo Fujita's
 //!   [tinyexr](https://github.com/syoyo/tinyexr)), with OpenEXR's DWAA and DWAB
-//!   ([openexr_nrp](https://github.com/OctoKeights/openexr_nrp)) and tinyexr's ZFP
-//!   ([zfp_nrp](https://github.com/OctoKeights/zfp_nrp)).
+//!   ([openexr_nrp](https://github.com/nrp-foundry/openexr_nrp)) and tinyexr's ZFP
+//!   ([zfp_nrp](https://github.com/nrp-foundry/zfp_nrp)).
 //!
 //! And around the ports, the crate's own: [`bc2`], the one block format of the family none of
 //! the originals has; [`image`], the images the encoders take, read from picture files and
@@ -67,12 +67,17 @@
 //!   file support on [`image::Image`] and [`image::HdrImage`], and the `stb_image` and
 //!   `stb_image_write` re-exports.
 //! - `exr`: OpenEXR (`.exr`) file support on [`image::HdrImage`] and the `tinyexr` re-export.
-//! - `nightly-simd`: the hottest loops of [`bc7e`] written with `std::simd`, which needs a
-//!   nightly compiler. The blocks are the same with and without it.
+//! - `nightly-simd`: the hottest loops of [`bc7e`], [`bc7enc`], [`bc6h_enc`] and [`rgbcx`]
+//!   written with `core::simd`, which needs a nightly compiler. The blocks are the same with and
+//!   without it.
 
+#![cfg_attr(all(not(feature = "std"), not(test)), no_std)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![forbid(unsafe_code)]
 #![cfg_attr(feature = "nightly-simd", feature(portable_simd))]
 #![warn(missing_docs)]
+
+extern crate alloc;
 
 pub mod bc2;
 pub mod bc6h;
@@ -82,11 +87,13 @@ pub mod bc7decomp;
 pub mod bc7e;
 pub mod bc7enc;
 #[cfg(feature = "dds")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dds")))]
 pub mod dds;
 pub mod ert;
 mod fmath;
 pub mod image;
 #[cfg(feature = "ktx")]
+#[cfg_attr(docsrs, doc(cfg(feature = "ktx")))]
 pub mod ktx;
 mod lanes;
 mod parallel;
@@ -116,8 +123,8 @@ impl LengthMismatch {
     }
 }
 
-impl std::fmt::Display for LengthMismatch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for LengthMismatch {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
             "{} blocks for {} sets of sixteen pixels",
@@ -126,18 +133,23 @@ impl std::fmt::Display for LengthMismatch {
     }
 }
 
-impl std::error::Error for LengthMismatch {}
+impl core::error::Error for LengthMismatch {}
 
 // The ports that are crates of their own, under the names they had here.
 #[cfg(feature = "zlib")]
+#[cfg_attr(docsrs, doc(cfg(feature = "zlib")))]
 pub use miniz_nrp as miniz;
 #[cfg(feature = "image-io")]
+#[cfg_attr(docsrs, doc(cfg(feature = "image-io")))]
 pub use stb_image_nrp as stb_image;
 #[cfg(feature = "image-io")]
+#[cfg_attr(docsrs, doc(cfg(feature = "image-io")))]
 pub use stb_image_write_nrp as stb_image_write;
 #[cfg(feature = "exr")]
+#[cfg_attr(docsrs, doc(cfg(feature = "exr")))]
 pub use tinyexr_nrp as tinyexr;
 #[cfg(feature = "zstd")]
+#[cfg_attr(docsrs, doc(cfg(feature = "zstd")))]
 pub use zstd_nrp as zstd;
 
 /// (The README's examples, compiled and run with the tests.)

@@ -4,28 +4,28 @@ version = 4
 
 [[package]]
 name = "libdeflate_nrp"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aea20f395695bf615cb5961655f0afb05cf1f47401edb8f49d60b804f9b89ef0"
+checksum = "1dc229f9a94cc288f05ee959f9ef136acc8cc41c3c1e8d6fef6315fa57113343"
 
 [[package]]
 name = "miniz_nrp"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c4acae7d6db8a2bd5d721cc94924e8e961e62ec2ad3e8e8d04fe6135cd111642"
+checksum = "8bd0d92bf0cb5f7d76c240772edd789e06416e6d38155b6198e70a17b0de22fe"
 
 [[package]]
 name = "openexr_nrp"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39e5d438fe16b7d6edb5d4cde94f47b8127d6bb47846641e79c3d7798a768613"
+checksum = "9d956bf934fdde1a12115b3ce52ee20852dac344d9c7ae35d5307ebb0e7152d6"
 dependencies = [
  "libdeflate_nrp",
 ]
 
 [[package]]
 name = "rustbcx"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "miniz_nrp",
  "stb_image_nrp",
@@ -36,21 +36,21 @@ dependencies = [
 
 [[package]]
 name = "stb_image_nrp"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14147c19462a7729ac48ebfda106e5515886d8ce0836730290f8e19e894ef256"
+checksum = "6fda7917f41aa14f800d2988624a1336901ab2817f333e57ee7478fd5907e5e0"
 
 [[package]]
 name = "stb_image_write_nrp"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f35584e7e0d9f6af42ab97c2c77ac5c1be31e7b3d8b62a1a1181d19bc5e6bde"
+checksum = "0d73f0433cbb793acb62c581bb689f99685c5c9931886412bf1c520dd924ad54"
 
 [[package]]
 name = "tinyexr_nrp"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "76e295571e13aa06dede822a1e81e479b595d4a6e49f1002f14b3e2b414f7ef6"
+checksum = "d270f3000c6c2f1c46a7d926ff4bbb065211aebc1e28bb568e7fa32a7d216864"
 dependencies = [
  "miniz_nrp",
  "openexr_nrp",
@@ -59,12 +59,12 @@ dependencies = [
 
 [[package]]
 name = "zfp_nrp"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "348dffd5b03b7ca31f57502a8f3b5d36ee0f39b9a192f7735689a3a575a71514"
+checksum = "44fe9ddd8f096575d8b3416c03606d1b902549764e7443d36aff5e583aa8b131"
 
 [[package]]
 name = "zstd_nrp"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a028c8733696739fbc0812227321c037214920dde569c69ff628ba9f6e7e491b"
+checksum = "98a504b0c54ad3c14045927af916d185320ddf778e1c1d5f48a10909138b4320"

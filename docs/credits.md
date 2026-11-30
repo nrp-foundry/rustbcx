@@ -37,13 +37,13 @@ notices, in its own repository:
 
 | Crate | Original | Authors | Licence |
 |---|---|---|---|
-| [miniz_nrp](https://github.com/OctoKeights/miniz_nrp) | [miniz](https://github.com/richgel999/miniz) | Rich Geldreich and others | MIT |
-| [zstd_nrp](https://github.com/OctoKeights/zstd_nrp) | [zstd](https://github.com/facebook/zstd) | Meta Platforms, Inc. and affiliates; originally by Yann Collet | BSD or GPL-2.0 |
-| [stb_image_nrp](https://github.com/OctoKeights/stb_image_nrp), [stb_image_write_nrp](https://github.com/OctoKeights/stb_image_write_nrp) | [stb](https://github.com/nothings/stb) | Sean Barrett and others; the JPEG writer is derived from Jon Olick's `jo_jpeg.cpp` | MIT or public domain |
-| [tinyexr_nrp](https://github.com/OctoKeights/tinyexr_nrp) | [tinyexr](https://github.com/syoyo/tinyexr) | Syoyo Fujita and many contributors, with code from OpenEXR by Industrial Light & Magic | BSD 3-Clause |
-| [openexr_nrp](https://github.com/OctoKeights/openexr_nrp) | [OpenEXR](https://github.com/AcademySoftwareFoundation/openexr) | DreamWorks Animation and the Contributors to the OpenEXR Project | BSD 3-Clause |
-| [zfp_nrp](https://github.com/OctoKeights/zfp_nrp) | [zfp](https://github.com/LLNL/zfp) | Lawrence Livermore National Security, LLC | BSD 3-Clause |
-| [libdeflate_nrp](https://github.com/OctoKeights/libdeflate_nrp) | [libdeflate](https://github.com/ebiggers/libdeflate) | Eric Biggers and others | MIT |
+| [miniz_nrp](https://github.com/nrp-foundry/miniz_nrp) | [miniz](https://github.com/richgel999/miniz) | Rich Geldreich and others | MIT |
+| [zstd_nrp](https://github.com/nrp-foundry/zstd_nrp) | [zstd](https://github.com/facebook/zstd) | Meta Platforms, Inc. and affiliates; originally by Yann Collet | BSD or GPL-2.0 |
+| [stb_image_nrp](https://github.com/nrp-foundry/stb_image_nrp), [stb_image_write_nrp](https://github.com/nrp-foundry/stb_image_write_nrp) | [stb](https://github.com/nothings/stb) | Sean Barrett and others; the JPEG writer is derived from Jon Olick's `jo_jpeg.cpp` | MIT or public domain |
+| [tinyexr_nrp](https://github.com/nrp-foundry/tinyexr_nrp) | [tinyexr](https://github.com/syoyo/tinyexr) | Syoyo Fujita and many contributors, with code from OpenEXR by Industrial Light & Magic | BSD 3-Clause |
+| [openexr_nrp](https://github.com/nrp-foundry/openexr_nrp) | [OpenEXR](https://github.com/AcademySoftwareFoundation/openexr) | DreamWorks Animation and the Contributors to the OpenEXR Project | BSD 3-Clause |
+| [zfp_nrp](https://github.com/nrp-foundry/zfp_nrp) | [zfp](https://github.com/LLNL/zfp) | Lawrence Livermore National Security, LLC | BSD 3-Clause |
+| [libdeflate_nrp](https://github.com/nrp-foundry/libdeflate_nrp) | [libdeflate](https://github.com/ebiggers/libdeflate) | Eric Biggers and others | MIT |
 
 The exact terms for each component are those in its notice file.
 

@@ -14,15 +14,16 @@
 // (Its colours are passed by reference, as the original passes them: by value, the encoder runs
 // about 0.1% more instructions.)
 #![allow(clippy::trivially_copy_pass_by_ref)]
-// (As in the original, loops index several arrays in step.)
-#![allow(clippy::needless_range_loop)]
+// (As in the original, loops index several arrays in step and use `(r, g, b, a, d)` channel names.)
+#![allow(clippy::needless_range_loop, clippy::many_single_char_names)]
 
 use crate::bc7decomp::{
     ANCHOR_INDEX_SECOND_SUBSET, ANCHOR_INDEX_THIRD_SUBSET_1, ANCHOR_INDEX_THIRD_SUBSET_2,
     ColorRgba, PARTITION2, PARTITION3,
 };
 use crate::fmath;
-use std::fmt;
+use crate::lanes::{F4, I4};
+use core::fmt;
 
 /// The bytes of a BC7 block.
 pub const BLOCK_SIZE: usize = 16;
@@ -72,7 +73,7 @@ impl fmt::Display for CompressBlockError {
     }
 }
 
-impl std::error::Error for CompressBlockError {}
+impl core::error::Error for CompressBlockError {}
 
 /// The settings of [`Bc7Enc::compress_block`]: `bc7enc_compress_block_params`.
 // (The original's switches, each independent of the others.)
@@ -316,12 +317,6 @@ fn squaref(i: f32) -> f32 {
     i * i
 }
 
-#[inline]
-fn iabs32(v: i32) -> i32 {
-    let msk = (v >> 31) as u32;
-    ((v as u32) ^ msk).wrapping_sub(msk) as i32
-}
-
 type Vec4F = [f32; 4];
 
 #[inline]
@@ -394,7 +389,7 @@ fn vec4f_mul(lhs: &Vec4F, s: f32) -> Vec4F {
 fn vec4f_normalize_in_place(v: &mut Vec4F) {
     let mut s = v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3];
     if s != 0.0 {
-        s = 1.0 / s.sqrt();
+        s = 1.0 / fmath::sqrtf(s);
         v[0] *= s;
         v[1] *= s;
         v[2] *= s;
@@ -871,15 +866,103 @@ fn evaluate_solution(
             selectors_temp[i] = best_sel as u8;
         }
     } else if !params.perceptual {
+        let w0 = I4::splat(params.weights[0] as i32);
+        let w1 = I4::splat(params.weights[1] as i32);
+        let w2 = I4::splat(params.weights[2] as i32);
+        let (chunks, rem) = pixels.as_chunks::<4>();
+        let rem_base = chunks.len() * 4;
+
         if params.has_alpha {
             let la = i32::from(actual_min_color[3]);
             let da = i32::from(actual_max_color[3]) - la;
+            let w3 = I4::splat(params.weights[3] as i32);
 
             let f = n as f32
                 / ((squarei(dr) + squarei(dg) + squarei(db) + squarei(da)) as f32
                     + 0.000_001_25_f32);
 
-            for (i, c) in pixels.iter().enumerate() {
+            let (lr4, lg4, lb4, la4) = (I4::splat(lr), I4::splat(lg), I4::splat(lb), I4::splat(la));
+            let (dr4, dg4, db4, da4) = (I4::splat(dr), I4::splat(dg), I4::splat(db), I4::splat(da));
+            let f4 = F4::splat(f);
+            let max_sel4 = I4::splat(n as i32 - 1);
+
+            for (ci, chunk) in chunks.iter().enumerate() {
+                let r = I4::from_array([
+                    i32::from(chunk[0][0]),
+                    i32::from(chunk[1][0]),
+                    i32::from(chunk[2][0]),
+                    i32::from(chunk[3][0]),
+                ]);
+                let g = I4::from_array([
+                    i32::from(chunk[0][1]),
+                    i32::from(chunk[1][1]),
+                    i32::from(chunk[2][1]),
+                    i32::from(chunk[3][1]),
+                ]);
+                let b = I4::from_array([
+                    i32::from(chunk[0][2]),
+                    i32::from(chunk[1][2]),
+                    i32::from(chunk[2][2]),
+                    i32::from(chunk[3][2]),
+                ]);
+                let a = I4::from_array([
+                    i32::from(chunk[0][3]),
+                    i32::from(chunk[1][3]),
+                    i32::from(chunk[2][3]),
+                    i32::from(chunk[3][3]),
+                ]);
+
+                let dot = r
+                    .sub(lr4)
+                    .mul(dr4)
+                    .add(g.sub(lg4).mul(dg4))
+                    .add(b.sub(lb4).mul(db4))
+                    .add(a.sub(la4).mul(da4));
+                let sel1 = dot
+                    .to_f4()
+                    .mul(f4)
+                    .add(F4::splat(0.5))
+                    .to_i4()
+                    .clamp(I4::splat(1), max_sel4);
+                let sel0 = sel1.sub(I4::splat(1));
+                let (s0, s1) = (sel0.to_array(), sel1.to_array());
+
+                let eval_err = |s: [i32; 4]| -> I4 {
+                    let gather = |ch: usize| {
+                        I4::from_array([
+                            i32::from(weighted_colors[s[0] as usize][ch]),
+                            i32::from(weighted_colors[s[1] as usize][ch]),
+                            i32::from(weighted_colors[s[2] as usize][ch]),
+                            i32::from(weighted_colors[s[3] as usize][ch]),
+                        ])
+                    };
+                    let d0 = gather(0).sub(r);
+                    let d1 = gather(1).sub(g);
+                    let d2 = gather(2).sub(b);
+                    let d3 = gather(3).sub(a);
+                    d0.mul(d0)
+                        .mul(w0)
+                        .add(d1.mul(d1).mul(w1))
+                        .add(d2.mul(d2).mul(w2))
+                        .add(d3.mul(d3).mul(w3))
+                };
+
+                let err0 = eval_err(s0);
+                let err1 = eval_err(s1);
+                let take0 = err0.sub(I4::splat(i32::MIN)).where_less(
+                    err1.sub(I4::splat(i32::MIN)),
+                    I4::splat(-1),
+                    I4::splat(0),
+                );
+                let chosen_err = take0.select_i4(err0, err1).to_array();
+                let chosen_sel = take0.select_i4(sel0, sel1).to_array();
+                for lane in 0..4 {
+                    total_err += u64::from(chosen_err[lane] as u32);
+                    selectors_temp[ci * 4 + lane] = chosen_sel[lane] as u8;
+                }
+            }
+
+            for (ri, c) in rem.iter().enumerate() {
                 let r = i32::from(c[0]);
                 let g = i32::from(c[1]);
                 let b = i32::from(c[2]);
@@ -911,13 +994,85 @@ fn evaluate_solution(
                 }
                 total_err += err1;
 
-                selectors_temp[i] = best_sel as u8;
+                selectors_temp[rem_base + ri] = best_sel as u8;
             }
         } else {
             let f =
                 n as f32 / ((squarei(dr) + squarei(dg) + squarei(db)) as f32 + 0.000_001_25_f32);
 
-            for (i, c) in pixels.iter().enumerate() {
+            let (lr4, lg4, lb4) = (I4::splat(lr), I4::splat(lg), I4::splat(lb));
+            let (dr4, dg4, db4) = (I4::splat(dr), I4::splat(dg), I4::splat(db));
+            let f4 = F4::splat(f);
+            let max_sel4 = I4::splat(n as i32 - 1);
+
+            for (ci, chunk) in chunks.iter().enumerate() {
+                let r = I4::from_array([
+                    i32::from(chunk[0][0]),
+                    i32::from(chunk[1][0]),
+                    i32::from(chunk[2][0]),
+                    i32::from(chunk[3][0]),
+                ]);
+                let g = I4::from_array([
+                    i32::from(chunk[0][1]),
+                    i32::from(chunk[1][1]),
+                    i32::from(chunk[2][1]),
+                    i32::from(chunk[3][1]),
+                ]);
+                let b = I4::from_array([
+                    i32::from(chunk[0][2]),
+                    i32::from(chunk[1][2]),
+                    i32::from(chunk[2][2]),
+                    i32::from(chunk[3][2]),
+                ]);
+
+                let dot = r
+                    .sub(lr4)
+                    .mul(dr4)
+                    .add(g.sub(lg4).mul(dg4))
+                    .add(b.sub(lb4).mul(db4));
+                let sel1 = dot
+                    .to_f4()
+                    .mul(f4)
+                    .add(F4::splat(0.5))
+                    .to_i4()
+                    .clamp(I4::splat(1), max_sel4);
+                let sel0 = sel1.sub(I4::splat(1));
+                let (s0, s1) = (sel0.to_array(), sel1.to_array());
+
+                let eval_err = |s: [i32; 4]| -> I4 {
+                    let gather = |ch: usize| {
+                        I4::from_array([
+                            i32::from(weighted_colors[s[0] as usize][ch]),
+                            i32::from(weighted_colors[s[1] as usize][ch]),
+                            i32::from(weighted_colors[s[2] as usize][ch]),
+                            i32::from(weighted_colors[s[3] as usize][ch]),
+                        ])
+                    };
+                    let d0 = gather(0).sub(r);
+                    let d1 = gather(1).sub(g);
+                    let d2 = gather(2).sub(b);
+                    d0.mul(d0)
+                        .mul(w0)
+                        .add(d1.mul(d1).mul(w1))
+                        .add(d2.mul(d2).mul(w2))
+                };
+
+                let err0 = eval_err(s0);
+                let err1 = eval_err(s1);
+                let take0 = err0.sub(I4::splat(i32::MIN)).where_less(
+                    err1.sub(I4::splat(i32::MIN)),
+                    I4::splat(-1),
+                    I4::splat(0),
+                );
+                let chosen_err = take0.select_i4(err0, err1).to_array();
+                let chosen_sel = take0.select_i4(sel0, sel1).to_array();
+                for lane in 0..4 {
+                    total_err += u64::from(chosen_err[lane] as u32);
+                    selectors_temp[ci * 4 + lane] = chosen_sel[lane] as u8;
+                }
+            }
+
+            for (ri, c) in rem.iter().enumerate() {
                 let r = i32::from(c[0]);
                 let g = i32::from(c[1]);
                 let b = i32::from(c[2]);
@@ -947,7 +1102,7 @@ fn evaluate_solution(
 
                 total_err += best_err;
 
-                selectors_temp[i] = best_sel as u8;
+                selectors_temp[rem_base + ri] = best_sel as u8;
             }
         }
     } else {
@@ -1041,19 +1196,32 @@ impl Bc7Enc {
     /// shared from then on.
     #[must_use]
     pub fn new() -> Self {
-        static TABLES: std::sync::OnceLock<Bc7EncTables> = std::sync::OnceLock::new();
-        Bc7Enc {
-            tables: TABLES.get_or_init(Bc7Enc::make_tables),
+        #[cfg(feature = "std")]
+        {
+            static TABLES: std::sync::OnceLock<Bc7EncTables> = std::sync::OnceLock::new();
+            Bc7Enc {
+                tables: TABLES.get_or_init(Bc7Enc::make_tables),
+            }
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            static TABLES: Bc7EncTables = Bc7Enc::make_tables();
+            Bc7Enc { tables: &TABLES }
         }
     }
 
     /// Makes the tables.
     // (One pass, step for step as the original's, its state shared throughout.)
     #[allow(clippy::too_many_lines)]
-    fn make_tables() -> Bc7EncTables {
+    const fn make_tables() -> Bc7EncTables {
+        let empty = EndpointErr {
+            error: 0,
+            lo: 0,
+            hi: 0,
+        };
         let mut tables = Bc7EncTables {
-            mode_1_optimal_endpoints: [[EndpointErr::default(); 2]; 256],
-            mode_7_optimal_endpoints: [[[EndpointErr::default(); 2]; 2]; 256],
+            mode_1_optimal_endpoints: [[empty; 2]; 256],
+            mode_7_optimal_endpoints: [[[empty; 2]; 2]; 256],
             mode1_rgba_midpoints: [[0.0; 2]; 64],
             mode5_rgba_midpoints: [0.0; 128],
             mode7_rgba_midpoints: [[0.0; 2]; 32],
@@ -1061,57 +1229,73 @@ impl Bc7Enc {
         };
 
         // Mode 7 endpoint midpoints
-        for p in 0..2u32 {
-            for i in 0..32u32 {
+        let mut p = 0u32;
+        while p < 2 {
+            let mut i = 0u32;
+            while i < 32 {
                 let mut vl = ((i << 1) | p) << 2;
                 vl |= vl >> 6;
                 let lo = vl as f32 / 255.0;
 
-                let mut vh = (((i + 1).min(31) << 1) | p) << 2;
+                let next_i = if i + 1 < 31 { i + 1 } else { 31 };
+                let mut vh = ((next_i << 1) | p) << 2;
                 vh |= vh >> 6;
                 let hi = vh as f32 / 255.0;
 
                 tables.mode7_rgba_midpoints[i as usize][p as usize] =
                     if i == 31 { 1.0 } else { (lo + hi) / 2.0 };
+                i += 1;
             }
+            p += 1;
         }
 
         // Mode 1 endpoint midpoints
-        for p in 0..2u32 {
-            for i in 0..64u32 {
+        let mut p = 0u32;
+        while p < 2 {
+            let mut i = 0u32;
+            while i < 64 {
                 let mut vl = ((i << 1) | p) << 1;
                 vl |= vl >> 7;
                 let lo = vl as f32 / 255.0;
 
-                let mut vh = (((i + 1).min(63) << 1) | p) << 1;
+                let next_i = if i + 1 < 63 { i + 1 } else { 63 };
+                let mut vh = ((next_i << 1) | p) << 1;
                 vh |= vh >> 7;
                 let hi = vh as f32 / 255.0;
 
                 tables.mode1_rgba_midpoints[i as usize][p as usize] =
                     if i == 63 { 1.0 } else { (lo + hi) / 2.0 };
+                i += 1;
             }
+            p += 1;
         }
 
         // Mode 5 endpoint midpoints
-        for i in 0..128u32 {
+        let mut i = 0u32;
+        while i < 128 {
             let mut vl = i << 1;
             vl |= vl >> 7;
             let lo = vl as f32 / 255.0;
 
-            let mut vh = (i + 1).min(127) << 1;
+            let next_i = if i + 1 < 127 { i + 1 } else { 127 };
+            let mut vh = next_i << 1;
             vh |= vh >> 7;
             let hi = vh as f32 / 255.0;
 
             tables.mode5_rgba_midpoints[i as usize] = if i == 127 { 1.0 } else { (lo + hi) / 2.0 };
+            i += 1;
         }
 
-        for p in 0..2u32 {
-            for i in 0..2048u32 {
+        let mut p = 0u32;
+        while p < 2 {
+            let mut i = 0u32;
+            while i < 2048 {
                 let f = i as f32 / 2047.0;
 
                 let mut best_err = 1e+9f32;
                 let mut best_index = 0i32;
-                for j in 0..64i32 {
+                let mut j = 0i32;
+                while j < 64 {
                     let ik = (j * 127 + 31) / 63;
                     let k = ((ik << 1) as u32 + p) as f32 / 255.0;
 
@@ -1120,82 +1304,129 @@ impl Bc7Enc {
                         best_err = e;
                         best_index = ik;
                     }
+                    j += 1;
                 }
 
                 tables.mode6_reduced_quant[i as usize][p as usize] = best_index as u8;
+                i += 1;
             }
+            p += 1;
         }
 
         // Mode 1
-        for c in 0..256i32 {
-            for lp in 0..2u32 {
+        let mut lp = 0u32;
+        while lp < 2 {
+            let mut first_step = [u32::MAX; 256];
+            let mut first_lo = [0u8; 256];
+            let mut first_hi = [0u8; 256];
+            let mut l = 0u32;
+            while l < 64 {
+                let mut low = ((l << 1) | lp) << 1;
+                low |= low >> 7;
+                let mut h = 0u32;
+                while h < 64 {
+                    let mut high = ((h << 1) | lp) << 1;
+                    high |= high >> 7;
+                    let k = ((low * (64 - WEIGHTS3[MODE_1_OPTIMAL_INDEX as usize])
+                        + high * WEIGHTS3[MODE_1_OPTIMAL_INDEX as usize]
+                        + 32)
+                        >> 6) as usize;
+                    if first_step[k] == u32::MAX {
+                        first_step[k] = l * 64 + h;
+                        first_lo[k] = l as u8;
+                        first_hi[k] = h as u8;
+                    }
+                    h += 1;
+                }
+                l += 1;
+            }
+            let mut c = 0usize;
+            while c < 256 {
                 let mut best = EndpointErr {
                     error: u16::MAX,
                     lo: 0,
                     hi: 0,
                 };
-
-                for l in 0..64u32 {
-                    let mut low = ((l << 1) | lp) << 1;
-                    low |= low >> 7;
-
-                    for h in 0..64u32 {
-                        let mut high = ((h << 1) | lp) << 1;
-                        high |= high >> 7;
-
-                        let k = ((low * (64 - WEIGHTS3[MODE_1_OPTIMAL_INDEX as usize])
-                            + high * WEIGHTS3[MODE_1_OPTIMAL_INDEX as usize]
-                            + 32)
-                            >> 6) as i32;
-
-                        let err = (k - c) * (k - c);
-                        if err < i32::from(best.error) {
-                            best.error = err as u16;
-                            best.lo = l as u8;
-                            best.hi = h as u8;
+                let mut best_step = u32::MAX;
+                let mut k = 0usize;
+                while k < 256 {
+                    let step = first_step[k];
+                    if step != u32::MAX {
+                        let d = k as i32 - c as i32;
+                        let err = (d * d) as u16;
+                        if err < best.error || (err == best.error && step < best_step) {
+                            best.error = err;
+                            best.lo = first_lo[k];
+                            best.hi = first_hi[k];
+                            best_step = step;
                         }
                     }
+                    k += 1;
                 }
-
-                tables.mode_1_optimal_endpoints[c as usize][lp as usize] = best;
+                tables.mode_1_optimal_endpoints[c][lp as usize] = best;
+                c += 1;
             }
+            lp += 1;
         }
 
         // Mode 7: 555.1 2-bit indices
-        for c in 0..256i32 {
-            for hp in 0..2u32 {
-                for lp in 0..2u32 {
+        let mut hp = 0u32;
+        while hp < 2 {
+            let mut lp = 0u32;
+            while lp < 2 {
+                let mut first_step = [u32::MAX; 256];
+                let mut first_lo = [0u8; 256];
+                let mut first_hi = [0u8; 256];
+                let mut l = 0u32;
+                while l < 32 {
+                    let mut low = ((l << 1) | lp) << 2;
+                    low |= low >> 6;
+                    let mut h = 0u32;
+                    while h < 32 {
+                        let mut high = ((h << 1) | hp) << 2;
+                        high |= high >> 6;
+                        let k = ((low * (64 - WEIGHTS2[MODE_7_OPTIMAL_INDEX as usize])
+                            + high * WEIGHTS2[MODE_7_OPTIMAL_INDEX as usize]
+                            + 32)
+                            >> 6) as usize;
+                        if first_step[k] == u32::MAX {
+                            first_step[k] = l * 32 + h;
+                            first_lo[k] = l as u8;
+                            first_hi[k] = h as u8;
+                        }
+                        h += 1;
+                    }
+                    l += 1;
+                }
+                let mut c = 0usize;
+                while c < 256 {
                     let mut best = EndpointErr {
                         error: u16::MAX,
                         lo: 0,
                         hi: 0,
                     };
-
-                    for l in 0..32u32 {
-                        let mut low = ((l << 1) | lp) << 2;
-                        low |= low >> 6;
-
-                        for h in 0..32u32 {
-                            let mut high = ((h << 1) | hp) << 2;
-                            high |= high >> 6;
-
-                            let k = ((low * (64 - WEIGHTS2[MODE_7_OPTIMAL_INDEX as usize])
-                                + high * WEIGHTS2[MODE_7_OPTIMAL_INDEX as usize]
-                                + 32)
-                                >> 6) as i32;
-
-                            let err = (k - c) * (k - c);
-                            if err < i32::from(best.error) {
-                                best.error = err as u16;
-                                best.lo = l as u8;
-                                best.hi = h as u8;
+                    let mut best_step = u32::MAX;
+                    let mut k = 0usize;
+                    while k < 256 {
+                        let step = first_step[k];
+                        if step != u32::MAX {
+                            let d = k as i32 - c as i32;
+                            let err = (d * d) as u16;
+                            if err < best.error || (err == best.error && step < best_step) {
+                                best.error = err;
+                                best.lo = first_lo[k];
+                                best.hi = first_hi[k];
+                                best_step = step;
                             }
                         }
+                        k += 1;
                     }
-
-                    tables.mode_7_optimal_endpoints[c as usize][hp as usize][lp as usize] = best;
+                    tables.mode_7_optimal_endpoints[c][hp as usize][lp as usize] = best;
+                    c += 1;
                 }
+                lp += 1;
             }
+            hp += 1;
         }
 
         tables
@@ -1791,7 +2022,7 @@ impl Bc7Enc {
             if len < 1e-10f32 {
                 axis = [0.0; 4];
             } else {
-                len = 1.0 / len.sqrt();
+                len = 1.0 / fmath::sqrtf(len);
                 vfr *= len;
                 vfg *= len;
                 vfb *= len;
@@ -1817,13 +2048,67 @@ impl Bc7Enc {
         }
 
         let (mut l, mut h) = (1e+9f32, -1e+9f32);
-
-        for pixel in pixels {
+        let (dot_chunks, dot_rem) = pixels.as_chunks::<4>();
+        if !dot_chunks.is_empty() {
+            let mut l4 = F4::splat(l);
+            let mut h4 = F4::splat(h);
+            let (m0, m1, m2, m3) = (
+                F4::splat(mean_color_scaled[0]),
+                F4::splat(mean_color_scaled[1]),
+                F4::splat(mean_color_scaled[2]),
+                F4::splat(mean_color_scaled[3]),
+            );
+            let (a0, a1, a2, a3) = (
+                F4::splat(axis[0]),
+                F4::splat(axis[1]),
+                F4::splat(axis[2]),
+                F4::splat(axis[3]),
+            );
+            for chunk in dot_chunks {
+                let pr = F4::from_array([
+                    f32::from(chunk[0][0]),
+                    f32::from(chunk[1][0]),
+                    f32::from(chunk[2][0]),
+                    f32::from(chunk[3][0]),
+                ]);
+                let pg = F4::from_array([
+                    f32::from(chunk[0][1]),
+                    f32::from(chunk[1][1]),
+                    f32::from(chunk[2][1]),
+                    f32::from(chunk[3][1]),
+                ]);
+                let pb = F4::from_array([
+                    f32::from(chunk[0][2]),
+                    f32::from(chunk[1][2]),
+                    f32::from(chunk[2][2]),
+                    f32::from(chunk[3][2]),
+                ]);
+                let pa = F4::from_array([
+                    f32::from(chunk[0][3]),
+                    f32::from(chunk[1][3]),
+                    f32::from(chunk[2][3]),
+                    f32::from(chunk[3][3]),
+                ]);
+                let d4 = pr
+                    .sub(m0)
+                    .mul(a0)
+                    .add(pg.sub(m1).mul(a1))
+                    .add(pb.sub(m2).mul(a2))
+                    .add(pa.sub(m3).mul(a3));
+                l4 = l4.lesser(d4);
+                h4 = h4.greater(d4);
+            }
+            for lv in l4.to_array() {
+                l = minimumf(l, lv);
+            }
+            for hv in h4.to_array() {
+                h = maximumf(h, hv);
+            }
+        }
+        for pixel in dot_rem {
             let color = vec4f_from_color(pixel);
-
             let q = vec4f_sub(&color, &mean_color_scaled);
             let d = vec4f_dot(&q, &axis);
-
             l = minimumf(l, d);
             h = maximumf(h, d);
         }
@@ -1840,7 +2125,7 @@ impl Bc7Enc {
 
         let white_vec = [1.0f32; 4];
         if vec4f_dot(&min_color, &white_vec) > vec4f_dot(&max_color, &white_vec) {
-            std::mem::swap(&mut min_color, &mut max_color);
+            core::mem::swap(&mut min_color, &mut max_color);
         }
 
         // First find a solution using the block's PCA.
@@ -2123,6 +2408,21 @@ fn color_cell_compression_est_mode1(
     };
 
     let mut total_err = 0u64;
+    let (chunks, rem) = pixels.as_chunks::<4>();
+    let (ar4, ag4, ab4) = (I4::splat(ar), I4::splat(ag), I4::splat(ab));
+    let (w0, w1, w2) = (
+        I4::splat(pweights[0] as i32),
+        I4::splat(pweights[1] as i32),
+        I4::splat(pweights[2] as i32),
+    );
+    let selector4 = |d: I4| -> I4 {
+        let mut s = I4::splat(0);
+        for (k, &t) in thresh.iter().enumerate() {
+            s = I4::splat(t).where_less_eq(d, I4::splat(k as i32 + 1), s);
+        }
+        s
+    };
+
     if perceptual {
         // Transform block's interpolated colors to YCbCr
         let mut l1 = [0i32; N];
@@ -2135,7 +2435,75 @@ fn color_cell_compression_est_mode1(
             cb1[j] = (i32::from(e1[2]) << 9) - l1[j];
         }
 
-        for c in pixels {
+        for chunk in chunks {
+            let r = I4::from_array([
+                i32::from(chunk[0][0]),
+                i32::from(chunk[1][0]),
+                i32::from(chunk[2][0]),
+                i32::from(chunk[3][0]),
+            ]);
+            let g = I4::from_array([
+                i32::from(chunk[0][1]),
+                i32::from(chunk[1][1]),
+                i32::from(chunk[2][1]),
+                i32::from(chunk[3][1]),
+            ]);
+            let b = I4::from_array([
+                i32::from(chunk[0][2]),
+                i32::from(chunk[1][2]),
+                i32::from(chunk[2][2]),
+                i32::from(chunk[3][2]),
+            ]);
+            let d = ar4.mul(r).add(ag4.mul(g)).add(ab4.mul(b));
+            let s = selector4(d).to_array();
+
+            let l2 = r
+                .mul(I4::splat(109))
+                .add(g.mul(I4::splat(366)))
+                .add(b.mul(I4::splat(37)));
+            let cr2 = r.shl(9).sub(l2);
+            let cb2 = b.shl(9).sub(l2);
+
+            let dl = I4::from_array([
+                l1[s[0] as usize],
+                l1[s[1] as usize],
+                l1[s[2] as usize],
+                l1[s[3] as usize],
+            ])
+            .sub(l2)
+            .shr(8);
+            let dcr = I4::from_array([
+                cr1[s[0] as usize],
+                cr1[s[1] as usize],
+                cr1[s[2] as usize],
+                cr1[s[3] as usize],
+            ])
+            .sub(cr2)
+            .shr(8);
+            let dcb = I4::from_array([
+                cb1[s[0] as usize],
+                cb1[s[1] as usize],
+                cb1[s[2] as usize],
+                cb1[s[3] as usize],
+            ])
+            .sub(cb2)
+            .shr(8);
+
+            let ie = w0
+                .mul(dl)
+                .mul(dl)
+                .add(w1.mul(dcr).mul(dcr))
+                .add(w2.mul(dcb).mul(dcb))
+                .to_array();
+            for lane_ie in ie {
+                total_err = total_err.wrapping_add(i64::from(lane_ie) as u64);
+                if total_err > best_err_so_far {
+                    return total_err;
+                }
+            }
+        }
+
+        for c in rem {
             let d = ar * i32::from(c[0]) + ag * i32::from(c[1]) + ab * i32::from(c[2]);
 
             let s = selector(d);
@@ -2171,7 +2539,52 @@ fn color_cell_compression_est_mode1(
             }
         }
     } else {
-        for c in pixels {
+        for chunk in chunks {
+            let r = I4::from_array([
+                i32::from(chunk[0][0]),
+                i32::from(chunk[1][0]),
+                i32::from(chunk[2][0]),
+                i32::from(chunk[3][0]),
+            ]);
+            let g = I4::from_array([
+                i32::from(chunk[0][1]),
+                i32::from(chunk[1][1]),
+                i32::from(chunk[2][1]),
+                i32::from(chunk[3][1]),
+            ]);
+            let b = I4::from_array([
+                i32::from(chunk[0][2]),
+                i32::from(chunk[1][2]),
+                i32::from(chunk[2][2]),
+                i32::from(chunk[3][2]),
+            ]);
+            let d = ar4.mul(r).add(ag4.mul(g)).add(ab4.mul(b));
+            let s = selector4(d).to_array();
+            let gather = |ch: usize| {
+                I4::from_array([
+                    i32::from(weighted_colors[s[0] as usize][ch]),
+                    i32::from(weighted_colors[s[1] as usize][ch]),
+                    i32::from(weighted_colors[s[2] as usize][ch]),
+                    i32::from(weighted_colors[s[3] as usize][ch]),
+                ])
+            };
+            let dr = gather(0).sub(r);
+            let dg = gather(1).sub(g);
+            let db = gather(2).sub(b);
+            let errs = w0
+                .mul(dr.mul(dr))
+                .add(w1.mul(dg.mul(dg)))
+                .add(w2.mul(db.mul(db)))
+                .to_array();
+            for lane_err in errs {
+                total_err += u64::from(lane_err as u32);
+                if total_err > best_err_so_far {
+                    return total_err;
+                }
+            }
+        }
+
+        for c in rem {
             let d = ar * i32::from(c[0]) + ag * i32::from(c[1]) + ab * i32::from(c[2]);
 
             let s = selector(d);
@@ -2285,6 +2698,22 @@ fn color_cell_compression_est_mode7(
     };
 
     let mut total_err = 0u64;
+    let (chunks, rem) = pixels.as_chunks::<4>();
+    let (ar4, ag4, ab4, aa4) = (I4::splat(ar), I4::splat(ag), I4::splat(ab), I4::splat(aa));
+    let (w0, w1, w2, w3) = (
+        I4::splat(pweights[0] as i32),
+        I4::splat(pweights[1] as i32),
+        I4::splat(pweights[2] as i32),
+        I4::splat(pweights[3] as i32),
+    );
+    let selector4 = |d: I4| -> I4 {
+        let mut s = I4::splat(0);
+        for (k, &t) in thresh.iter().enumerate() {
+            s = I4::splat(t).where_less_eq(d, I4::splat(k as i32 + 1), s);
+        }
+        s
+    };
+
     if perceptual {
         // Transform block's interpolated colors to YCbCr
         let mut l1 = [0i32; N];
@@ -2297,7 +2726,88 @@ fn color_cell_compression_est_mode7(
             cb1[j] = (i32::from(e1[2]) << 9) - l1[j];
         }
 
-        for c in pixels {
+        for chunk in chunks {
+            let r = I4::from_array([
+                i32::from(chunk[0][0]),
+                i32::from(chunk[1][0]),
+                i32::from(chunk[2][0]),
+                i32::from(chunk[3][0]),
+            ]);
+            let g = I4::from_array([
+                i32::from(chunk[0][1]),
+                i32::from(chunk[1][1]),
+                i32::from(chunk[2][1]),
+                i32::from(chunk[3][1]),
+            ]);
+            let b = I4::from_array([
+                i32::from(chunk[0][2]),
+                i32::from(chunk[1][2]),
+                i32::from(chunk[2][2]),
+                i32::from(chunk[3][2]),
+            ]);
+            let a = I4::from_array([
+                i32::from(chunk[0][3]),
+                i32::from(chunk[1][3]),
+                i32::from(chunk[2][3]),
+                i32::from(chunk[3][3]),
+            ]);
+            let d = ar4.mul(r).add(ag4.mul(g)).add(ab4.mul(b)).add(aa4.mul(a));
+            let s = selector4(d).to_array();
+
+            let l2 = r
+                .mul(I4::splat(109))
+                .add(g.mul(I4::splat(366)))
+                .add(b.mul(I4::splat(37)));
+            let cr2 = r.shl(9).sub(l2);
+            let cb2 = b.shl(9).sub(l2);
+
+            let dl = I4::from_array([
+                l1[s[0] as usize],
+                l1[s[1] as usize],
+                l1[s[2] as usize],
+                l1[s[3] as usize],
+            ])
+            .sub(l2)
+            .shr(8);
+            let dcr = I4::from_array([
+                cr1[s[0] as usize],
+                cr1[s[1] as usize],
+                cr1[s[2] as usize],
+                cr1[s[3] as usize],
+            ])
+            .sub(cr2)
+            .shr(8);
+            let dcb = I4::from_array([
+                cb1[s[0] as usize],
+                cb1[s[1] as usize],
+                cb1[s[2] as usize],
+                cb1[s[3] as usize],
+            ])
+            .sub(cb2)
+            .shr(8);
+            let dca = a.sub(I4::from_array([
+                i32::from(weighted_colors[s[0] as usize][3]),
+                i32::from(weighted_colors[s[1] as usize][3]),
+                i32::from(weighted_colors[s[2] as usize][3]),
+                i32::from(weighted_colors[s[3] as usize][3]),
+            ]));
+
+            let ie = w0
+                .mul(dl)
+                .mul(dl)
+                .add(w1.mul(dcr).mul(dcr))
+                .add(w2.mul(dcb).mul(dcb))
+                .add(w3.mul(dca).mul(dca))
+                .to_array();
+            for lane_ie in ie {
+                total_err = total_err.wrapping_add(i64::from(lane_ie) as u64);
+                if total_err > best_err_so_far {
+                    return total_err;
+                }
+            }
+        }
+
+        for c in rem {
             let d = ar * i32::from(c[0])
                 + ag * i32::from(c[1])
                 + ab * i32::from(c[2])
@@ -2342,7 +2852,60 @@ fn color_cell_compression_est_mode7(
             }
         }
     } else {
-        for c in pixels {
+        for chunk in chunks {
+            let r = I4::from_array([
+                i32::from(chunk[0][0]),
+                i32::from(chunk[1][0]),
+                i32::from(chunk[2][0]),
+                i32::from(chunk[3][0]),
+            ]);
+            let g = I4::from_array([
+                i32::from(chunk[0][1]),
+                i32::from(chunk[1][1]),
+                i32::from(chunk[2][1]),
+                i32::from(chunk[3][1]),
+            ]);
+            let b = I4::from_array([
+                i32::from(chunk[0][2]),
+                i32::from(chunk[1][2]),
+                i32::from(chunk[2][2]),
+                i32::from(chunk[3][2]),
+            ]);
+            let a = I4::from_array([
+                i32::from(chunk[0][3]),
+                i32::from(chunk[1][3]),
+                i32::from(chunk[2][3]),
+                i32::from(chunk[3][3]),
+            ]);
+            let d = ar4.mul(r).add(ag4.mul(g)).add(ab4.mul(b)).add(aa4.mul(a));
+            let s = selector4(d).to_array();
+            let gather = |ch: usize| {
+                I4::from_array([
+                    i32::from(weighted_colors[s[0] as usize][ch]),
+                    i32::from(weighted_colors[s[1] as usize][ch]),
+                    i32::from(weighted_colors[s[2] as usize][ch]),
+                    i32::from(weighted_colors[s[3] as usize][ch]),
+                ])
+            };
+            let dr = gather(0).sub(r);
+            let dg = gather(1).sub(g);
+            let db = gather(2).sub(b);
+            let da = gather(3).sub(a);
+            let errs = w0
+                .mul(dr.mul(dr))
+                .add(w1.mul(dg.mul(dg)))
+                .add(w2.mul(db.mul(db)))
+                .add(w3.mul(da.mul(da)))
+                .to_array();
+            for lane_err in errs {
+                total_err += u64::from(lane_err as u32);
+                if total_err > best_err_so_far {
+                    return total_err;
+                }
+            }
+        }
+
+        for c in rem {
             let d = ar * i32::from(c[0])
                 + ag * i32::from(c[1])
                 + ab * i32::from(c[2])
@@ -2674,10 +3237,10 @@ pub fn encode_bc7_block(block: &mut [u8; 16], results: &OptimizationResults) {
 
             if get_bc7_mode_has_seperate_alpha_selectors(best_mode) {
                 for q in 0..3 {
-                    std::mem::swap(&mut low[k][q], &mut high[k][q]);
+                    core::mem::swap(&mut low[k][q], &mut high[k][q]);
                 }
             } else {
-                std::mem::swap(&mut low[k], &mut high[k]);
+                core::mem::swap(&mut low[k], &mut high[k]);
             }
 
             if MODE_HAS_SHARED_P_BITS[best_mode as usize] == 0 {
@@ -2698,7 +3261,7 @@ pub fn encode_bc7_block(block: &mut [u8; 16], results: &OptimizationResults) {
                     }
                 }
 
-                std::mem::swap(&mut low[k][3], &mut high[k][3]);
+                core::mem::swap(&mut low[k][3], &mut high[k][3]);
             }
         }
     }
@@ -2877,37 +3440,29 @@ impl Bc7Enc {
                 vals[2] = (vals[0] * (64 - w_s2) + vals[3] * w_s2 + 32) >> 6;
 
                 let mut trial_alpha_selectors = [0u8; 16];
-
                 let mut trial_alpha_err = 0u64;
-                for i in 0..16 {
-                    let a = i32::from(pixels[i][3]);
-
-                    let mut s = 0;
-                    let mut be = iabs32(a - vals[0]);
-
-                    let mut e = iabs32(a - vals[1]);
-                    if e < be {
-                        be = e;
-                        s = 1;
+                let w3 = I4::splat(params.weights[3] as i32);
+                for chunk_idx in 0..4 {
+                    let base = chunk_idx * 4;
+                    let a = I4::from_array([
+                        i32::from(pixels[base][3]),
+                        i32::from(pixels[base + 1][3]),
+                        i32::from(pixels[base + 2][3]),
+                        i32::from(pixels[base + 3][3]),
+                    ]);
+                    let mut be = a.sub(I4::splat(vals[0])).abs();
+                    let mut s = I4::splat(0);
+                    for (j, &vj) in vals.iter().enumerate().skip(1) {
+                        let e = a.sub(I4::splat(vj)).abs();
+                        s = e.where_less(be, I4::splat(j as i32), s);
+                        be = e.min(be);
                     }
-
-                    e = iabs32(a - vals[2]);
-                    if e < be {
-                        be = e;
-                        s = 2;
+                    let sel_arr = s.to_array();
+                    let err_arr = be.mul(be).mul(w3).to_array();
+                    for lane in 0..4 {
+                        trial_alpha_selectors[base + lane] = sel_arr[lane] as u8;
+                        trial_alpha_err += u64::from(err_arr[lane] as u32);
                     }
-
-                    e = iabs32(a - vals[3]);
-                    if e < be {
-                        be = e;
-                        s = 3;
-                    }
-
-                    trial_alpha_selectors[i] = s;
-
-                    let a_err = ((be * be) as u32).wrapping_mul(params.weights[3]);
-
-                    trial_alpha_err += u64::from(a_err);
                 }
 
                 if trial_alpha_err < mode5_alpha_err {
@@ -2927,7 +3482,7 @@ impl Bc7Enc {
                     let mut new_lo_a = clampi(f2i(fmath::floor(xl + 0.5)), 0, 255) as u32;
                     let mut new_hi_a = clampi(f2i(fmath::floor(xh + 0.5)), 0, 255) as u32;
                     if new_lo_a > new_hi_a {
-                        std::mem::swap(&mut new_lo_a, &mut new_hi_a);
+                        core::mem::swap(&mut new_lo_a, &mut new_hi_a);
                     }
 
                     if new_lo_a == lo_a && new_hi_a == hi_a {
@@ -3306,42 +3861,54 @@ impl Bc7Enc {
         if comp_params.force_selectors && comp_params.selectors.iter().any(|&s| s >= 16) {
             return Err(CompressBlockError::SelectorOutOfRange);
         }
-        let any_alpha = std::sync::atomic::AtomicBool::new(false);
-        let error: std::sync::Mutex<Option<CompressBlockError>> = std::sync::Mutex::new(None);
-        crate::parallel::for_each_run(blocks, pixels, threads, |blocks, pixels| {
-            let mut local_alpha = false;
-            for (block, pixel_block) in blocks.iter_mut().zip(pixels) {
-                if error
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .is_some()
-                {
-                    return;
-                }
-                match self.compress_block(block, pixel_block, comp_params) {
-                    Ok(alpha) => local_alpha |= alpha,
-                    Err(err) => {
-                        let mut slot = error
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if slot.is_none() {
-                            *slot = Some(err);
-                        }
+        #[cfg(feature = "std")]
+        {
+            let any_alpha = core::sync::atomic::AtomicBool::new(false);
+            let error: std::sync::Mutex<Option<CompressBlockError>> = std::sync::Mutex::new(None);
+            crate::parallel::for_each_run(blocks, pixels, threads, |blocks, pixels| {
+                let mut local_alpha = false;
+                for (block, pixel_block) in blocks.iter_mut().zip(pixels) {
+                    if error
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_some()
+                    {
                         return;
                     }
+                    match self.compress_block(block, pixel_block, comp_params) {
+                        Ok(alpha) => local_alpha |= alpha,
+                        Err(err) => {
+                            let mut slot = error
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if slot.is_none() {
+                                *slot = Some(err);
+                            }
+                            return;
+                        }
+                    }
                 }
+                if local_alpha {
+                    any_alpha.store(true, core::sync::atomic::Ordering::Relaxed);
+                }
+            });
+            if let Some(err) = error
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            {
+                return Err(err);
             }
-            if local_alpha {
-                any_alpha.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-        });
-        if let Some(err) = error
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-        {
-            return Err(err);
+            Ok(any_alpha.into_inner())
         }
-        Ok(any_alpha.into_inner())
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = threads;
+            let mut any_alpha = false;
+            for (block, pixel_block) in blocks.iter_mut().zip(pixels) {
+                any_alpha |= self.compress_block(block, pixel_block, comp_params)?;
+            }
+            Ok(any_alpha)
+        }
     }
 }
 

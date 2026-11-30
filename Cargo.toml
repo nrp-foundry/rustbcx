@@ -1,11 +1,11 @@
 [package]
 name = "rustbcx"
 description = "Deterministic BC1 to BC7 GPU texture compression in pure, safe Rust: bit-identical ports of bc7enc_rdo and related encoders, with DDS and KTX output."
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
-repository = "https://github.com/OctoKeights/rustbcx"
+repository = "https://github.com/nrp-foundry/rustbcx"
 readme = "README.md"
 keywords = ["bc7", "bc6h", "dds", "texture", "compression"]
 categories = ["compression", "graphics", "game-development"]
@@ -16,14 +16,19 @@ exclude = [
     "clippy.toml",
     "rust-toolchain.toml",
     "tests/",
+    "fuzz/",
 ]
 
+[package.metadata.docs.rs]
+features = ["std", "dds", "ktx", "zlib", "zstd", "image-io", "exr"]
+rustdoc-args = ["--cfg", "docsrs"]
+
 [dependencies]
-miniz_nrp = { version = "0.3.0", optional = true, default-features = false }
-stb_image_nrp = { version = "0.3.0", optional = true, default-features = false }
-stb_image_write_nrp = { version = "0.3.0", optional = true, default-features = false }
-tinyexr_nrp = { version = "0.4.0", optional = true, default-features = false, features = ["dwa", "zfp"] }
-zstd_nrp = { version = "0.3.0", optional = true, default-features = false }
+miniz_nrp = { version = "0.4.0", optional = true, default-features = false }
+stb_image_nrp = { version = "0.4.0", optional = true, default-features = false }
+stb_image_write_nrp = { version = "0.4.0", optional = true, default-features = false }
+tinyexr_nrp = { version = "0.5.0", optional = true, default-features = false, features = ["dwa", "zfp"] }
+zstd_nrp = { version = "0.4.0", optional = true, default-features = false }
 
 [features]
 default = ["std", "dds", "ktx", "zlib", "zstd", "image-io", "exr"]
@@ -63,6 +68,10 @@ required-features = ["std", "dds"]
 name = "files"
 required-features = ["std", "dds", "ktx", "zlib", "zstd", "exr"]
 
+[[example]]
+name = "normal_and_cutout"
+required-features = ["std", "dds", "ktx"]
+
 [profile.test]
 opt-level = 2
 
@@ -70,6 +79,7 @@ opt-level = 2
 # No unsafe code in the library, its tests, examples or benchmarks.
 unsafe_code = "forbid"
 missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(docsrs)'] }
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }

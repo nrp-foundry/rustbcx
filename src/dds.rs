@@ -1,12 +1,16 @@
 //! `.dds` files, DirectDraw Surface: the container Direct3D tools read and write.
 //!
 //! [`write()`] for one level, without sRGB, gives the bytes `bc7enc_rdo`'s `save_dds`
-//! (`utils.cpp`) writes. Mip levels, sRGB, BC2, BC6H, cube maps, arrays, volume textures and
-//! [`read()`] are the crate's own.
+//! (`utils.cpp`) writes. Mip levels, sRGB, BC2, BC6H, uncompressed pixel formats, cube maps,
+//! arrays, volume textures and [`read()`] are the crate's own.
 //!
 //! A `.dds` file holds a texture of several images image by image, each with all its mip
 //! levels (a volume texture level by level, each with all its slices); [`Texture`] holds it
 //! level by level, and the two here put it one way and the other.
+
+#[cfg(feature = "std")]
+use alloc::vec;
+use alloc::vec::Vec;
 
 use crate::texture::{
     MAX_TEXTURE_BYTES, Reader, Texture, TextureError, TextureFormat, texture_from_header,
@@ -15,11 +19,14 @@ use crate::texture::{
 const DDSD_CAPS: u32 = 0x1;
 const DDSD_HEIGHT: u32 = 0x2;
 const DDSD_WIDTH: u32 = 0x4;
+const DDSD_PITCH: u32 = 0x8;
 const DDSD_PIXELFORMAT: u32 = 0x1000;
 const DDSD_MIPMAPCOUNT: u32 = 0x2_0000;
 const DDSD_LINEARSIZE: u32 = 0x8_0000;
 const DDSD_DEPTH: u32 = 0x80_0000;
+const DDPF_ALPHAPIXELS: u32 = 0x1;
 const DDPF_FOURCC: u32 = 0x4;
+const DDPF_RGB: u32 = 0x40;
 const DDSCAPS_COMPLEX: u32 = 0x8;
 const DDSCAPS_TEXTURE: u32 = 0x1000;
 const DDSCAPS_MIPMAP: u32 = 0x40_0000;
@@ -30,6 +37,7 @@ const DDSCAPS2_VOLUME: u32 = 0x20_0000;
 const D3D10_RESOURCE_DIMENSION_TEXTURE2D: u32 = 3;
 const D3D10_RESOURCE_DIMENSION_TEXTURE3D: u32 = 4;
 const DDS_RESOURCE_MISC_TEXTURECUBE: u32 = 0x4;
+const D3DFMT_A16B16G16R16F: u32 = 113;
 
 const fn fourcc(code: [u8; 4]) -> u32 {
     u32::from_le_bytes(code)
@@ -52,35 +60,83 @@ fn dxgi_format(format: TextureFormat, srgb: bool) -> u32 {
         (TextureFormat::Bc6hSigned, _) => 96,
         (TextureFormat::Bc7, false) => 98,
         (TextureFormat::Bc7, true) => 99,
+        (TextureFormat::Rgba8, _) => 28,
+        (TextureFormat::Srgba8, _) => 29,
+        (TextureFormat::Bgra8, _) => 87,
+        (TextureFormat::Rgba16F, _) => 10,
+        (TextureFormat::R8, _) => 61,
+        (TextureFormat::Rg8, _) => 49,
     }
 }
 
+#[derive(Clone, Copy)]
+enum HeaderPixelFormat {
+    FourCc(u32),
+    Rgb32 {
+        r_mask: u32,
+        g_mask: u32,
+        b_mask: u32,
+        a_mask: u32,
+    },
+    Dx10,
+}
+
 /// Builds the 128-byte (or 148-byte DX10) `.dds` header into a fixed stack buffer.
+#[allow(clippy::too_many_lines)]
 fn encode_header(texture: &Texture, force_dx10_header: bool) -> Option<([u8; 148], usize)> {
     if !texture.is_valid() {
         return None;
     }
-    let linear_size = u32::try_from(texture.checked_image_bytes(0)?).ok()?;
     let levels = u32::try_from(texture.levels.len()).ok()?;
-    let srgb = texture.srgb && texture.format.can_be_srgb();
-    let legacy_fourcc = match texture.format {
-        _ if force_dx10_header || srgb || texture.layers != 0 => None,
-        TextureFormat::Bc1 => Some(fourcc(*b"DXT1")),
-        TextureFormat::Bc2 => Some(fourcc(*b"DXT3")),
-        TextureFormat::Bc3 => Some(fourcc(*b"DXT5")),
-        TextureFormat::Bc4 => Some(fourcc(*b"ATI1")),
-        TextureFormat::Bc4Signed => Some(fourcc(*b"BC4S")),
-        TextureFormat::Bc5 => Some(fourcc(*b"ATI2")),
-        TextureFormat::Bc5Signed => Some(fourcc(*b"BC5S")),
-        TextureFormat::Bc6hUnsigned | TextureFormat::Bc6hSigned | TextureFormat::Bc7 => None,
+    let srgb = (texture.srgb && texture.format.can_be_srgb())
+        || matches!(texture.format, TextureFormat::Srgba8);
+
+    let (size_flag, pitch_or_linear) = if let Some(bpp) = texture.format.bytes_per_pixel() {
+        let row_bytes = usize::try_from(texture.width).ok()?.checked_mul(bpp)?;
+        (DDSD_PITCH, u32::try_from(row_bytes).ok()?)
+    } else {
+        (
+            DDSD_LINEARSIZE,
+            u32::try_from(texture.checked_image_bytes(0)?).ok()?,
+        )
+    };
+
+    let pf = match texture.format {
+        _ if force_dx10_header || srgb || texture.layers != 0 => HeaderPixelFormat::Dx10,
+        TextureFormat::Bc1 => HeaderPixelFormat::FourCc(fourcc(*b"DXT1")),
+        TextureFormat::Bc2 => HeaderPixelFormat::FourCc(fourcc(*b"DXT3")),
+        TextureFormat::Bc3 => HeaderPixelFormat::FourCc(fourcc(*b"DXT5")),
+        TextureFormat::Bc4 => HeaderPixelFormat::FourCc(fourcc(*b"ATI1")),
+        TextureFormat::Bc4Signed => HeaderPixelFormat::FourCc(fourcc(*b"BC4S")),
+        TextureFormat::Bc5 => HeaderPixelFormat::FourCc(fourcc(*b"ATI2")),
+        TextureFormat::Bc5Signed => HeaderPixelFormat::FourCc(fourcc(*b"BC5S")),
+        TextureFormat::Rgba8 => HeaderPixelFormat::Rgb32 {
+            r_mask: 0x0000_00FF,
+            g_mask: 0x0000_FF00,
+            b_mask: 0x00FF_0000,
+            a_mask: 0xFF00_0000,
+        },
+        TextureFormat::Bgra8 => HeaderPixelFormat::Rgb32 {
+            r_mask: 0x00FF_0000,
+            g_mask: 0x0000_FF00,
+            b_mask: 0x0000_00FF,
+            a_mask: 0xFF00_0000,
+        },
+        TextureFormat::Bc6hUnsigned
+        | TextureFormat::Bc6hSigned
+        | TextureFormat::Bc7
+        | TextureFormat::Srgba8
+        | TextureFormat::Rgba16F
+        | TextureFormat::R8
+        | TextureFormat::Rg8 => HeaderPixelFormat::Dx10,
     };
 
     let mut desc = [0u32; 31];
     desc[0] = 124;
-    desc[1] = DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT | DDSD_CAPS | DDSD_LINEARSIZE;
+    desc[1] = DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT | DDSD_CAPS | size_flag;
     desc[2] = texture.height;
     desc[3] = texture.width;
-    desc[4] = linear_size;
+    desc[4] = pitch_or_linear;
     if texture.depth != 0 {
         desc[1] |= DDSD_DEPTH;
         desc[5] = texture.depth;
@@ -90,8 +146,29 @@ fn encode_header(texture: &Texture, force_dx10_header: bool) -> Option<([u8; 148
         desc[6] = levels;
     }
     desc[18] = 32;
-    desc[19] = DDPF_FOURCC;
-    desc[20] = legacy_fourcc.unwrap_or(fourcc(*b"DX10"));
+    match pf {
+        HeaderPixelFormat::FourCc(code) => {
+            desc[19] = DDPF_FOURCC;
+            desc[20] = code;
+        }
+        HeaderPixelFormat::Rgb32 {
+            r_mask,
+            g_mask,
+            b_mask,
+            a_mask,
+        } => {
+            desc[19] = DDPF_RGB | DDPF_ALPHAPIXELS;
+            desc[21] = 32;
+            desc[22] = r_mask;
+            desc[23] = g_mask;
+            desc[24] = b_mask;
+            desc[25] = a_mask;
+        }
+        HeaderPixelFormat::Dx10 => {
+            desc[19] = DDPF_FOURCC;
+            desc[20] = fourcc(*b"DX10");
+        }
+    }
     desc[26] = DDSCAPS_TEXTURE
         | if levels > 1 { DDSCAPS_MIPMAP } else { 0 }
         | if levels > 1 || texture.cube || texture.depth != 0 || texture.layers > 1 {
@@ -115,7 +192,7 @@ fn encode_header(texture: &Texture, force_dx10_header: bool) -> Option<([u8; 148
         header[4 + i * 4..8 + i * 4].copy_from_slice(&value.to_le_bytes());
     }
     let mut len = 128;
-    if legacy_fourcc.is_none() {
+    if matches!(pf, HeaderPixelFormat::Dx10) {
         let dimension = if texture.depth != 0 {
             D3D10_RESOURCE_DIMENSION_TEXTURE3D
         } else {
@@ -143,10 +220,11 @@ fn encode_header(texture: &Texture, force_dx10_header: bool) -> Option<([u8; 148
 /// The bytes of a `.dds` file for a texture.
 ///
 /// BC1, BC2, BC3, BC4 and BC5 (including signed `BC4S` and `BC5S`) get the old header with a
-/// FourCC (`DXT1`, `DXT3`, `DXT5`, `ATI1`, `BC4S`, `ATI2`, `BC5S`), which every tool reads,
-/// unless `force_dx10_header` is set; BC7, BC6H, anything marked sRGB and every texture array
-/// get the DX10 header, which is the only one that can say so. A cube map and a volume texture
-/// fit either header.
+/// FourCC (`DXT1`, `DXT3`, `DXT5`, `ATI1`, `BC4S`, `ATI2`, `BC5S`), and linear non-array
+/// `Rgba8` / `Bgra8` get the legacy 32-bit `DDPF_RGB` bitmask header, unless
+/// `force_dx10_header` is set; BC7, BC6H, `Srgba8`, `Rgba16F`, `R8`, `Rg8`, anything marked
+/// sRGB and every texture array get the DX10 header. A cube map and a volume texture fit
+/// either header.
 ///
 /// None when the texture is not whole ([`Texture::is_valid`]) or its first image exceeds
 /// `u32::MAX` bytes.
@@ -182,6 +260,7 @@ pub fn write(texture: &Texture, force_dx10_header: bool) -> Option<Vec<u8>> {
 /// Returns `InvalidInput` if `!texture.is_valid()` or the first image exceeds `u32::MAX` bytes,
 /// and propagates any I/O error from `writer`.
 #[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub fn write_to(
     texture: &Texture,
     force_dx10_header: bool,
@@ -220,14 +299,20 @@ pub fn write_to(
     Ok(())
 }
 
+struct ParsedDdsHeader {
+    texture: Texture,
+    data_offset: usize,
+    level0_row_pitch: Option<usize>,
+    fill_opaque_alpha: bool,
+}
+
 /// Parses a `.dds` header (after the 4-byte `"DDS "` signature) and returns an empty-levels
-/// [`Texture`] validated against `max_bytes`, plus the byte offset (`128` or `148`) where block
-/// data starts.
+/// [`Texture`] validated against `max_bytes`, plus payload layout metadata.
 #[allow(clippy::too_many_lines)]
 fn parse_header(
     header_after_magic: &[u8],
     max_bytes: usize,
-) -> Result<(Texture, usize), TextureError> {
+) -> Result<ParsedDdsHeader, TextureError> {
     let mut reader = Reader {
         bytes: header_after_magic,
         at: 0,
@@ -240,9 +325,6 @@ fn parse_header(
         return Err(TextureError::Invalid("the header's sizes are wrong"));
     }
     let (height, width) = (desc[2], desc[3]);
-    if desc[19] & DDPF_FOURCC == 0 {
-        return Err(TextureError::Unsupported("pixels that are not in blocks"));
-    }
     let mut cube = desc[27] & DDSCAPS2_CUBEMAP != 0;
     let mut depth = if desc[27] & DDSCAPS2_VOLUME != 0 {
         desc[5].max(1)
@@ -250,110 +332,178 @@ fn parse_header(
         0
     };
     let mut layers = 0;
+    let mut fill_opaque_alpha = false;
+    let mut is_dx10_header = false;
 
-    let code = desc[20];
-    let (format, srgb) = if code == fourcc(*b"DX10") {
-        let (dxgi, dimension, misc, array_size) =
-            (reader.u32()?, reader.u32()?, reader.u32()?, reader.u32()?);
-        reader.u32()?;
-        if array_size == 0 {
-            return Err(TextureError::Invalid("an array size of nothing"));
-        }
-        match dimension {
-            D3D10_RESOURCE_DIMENSION_TEXTURE2D => {
-                cube = misc & DDS_RESOURCE_MISC_TEXTURECUBE != 0;
-                depth = 0;
-                layers = if array_size > 1 { array_size } else { 0 };
+    let (format, srgb) = if desc[19] & DDPF_FOURCC != 0 {
+        let code = desc[20];
+        if code == fourcc(*b"DX10") {
+            is_dx10_header = true;
+            let (dxgi, dimension, misc, array_size) =
+                (reader.u32()?, reader.u32()?, reader.u32()?, reader.u32()?);
+            reader.u32()?;
+            if array_size == 0 {
+                return Err(TextureError::Invalid("an array size of nothing"));
             }
-            D3D10_RESOURCE_DIMENSION_TEXTURE3D => {
-                if array_size > 1 {
+            match dimension {
+                D3D10_RESOURCE_DIMENSION_TEXTURE2D => {
+                    cube = misc & DDS_RESOURCE_MISC_TEXTURECUBE != 0;
+                    depth = 0;
+                    layers = if array_size > 1 { array_size } else { 0 };
+                }
+                D3D10_RESOURCE_DIMENSION_TEXTURE3D => {
+                    if array_size > 1 {
+                        return Err(TextureError::Unsupported(
+                            "an array or a cube map of volume textures",
+                        ));
+                    }
+                    cube = false;
+                    depth = desc[5].max(1);
+                }
+                _ => {
                     return Err(TextureError::Unsupported(
-                        "an array or a cube map of volume textures",
+                        "a texture that is neither 2D nor 3D",
                     ));
                 }
-                cube = false;
-                depth = desc[5].max(1);
             }
-            _ => {
-                return Err(TextureError::Unsupported(
-                    "a texture that is neither 2D nor 3D",
-                ));
+            match dxgi {
+                9 | 10 => (TextureFormat::Rgba16F, false),
+                27 | 28 => (TextureFormat::Rgba8, false),
+                29 => (TextureFormat::Srgba8, true),
+                48 | 49 => (TextureFormat::Rg8, false),
+                60 | 61 => (TextureFormat::R8, false),
+                70 | 71 => (TextureFormat::Bc1, false),
+                72 => (TextureFormat::Bc1, true),
+                73 | 74 => (TextureFormat::Bc2, false),
+                75 => (TextureFormat::Bc2, true),
+                76 | 77 => (TextureFormat::Bc3, false),
+                78 => (TextureFormat::Bc3, true),
+                79 | 80 => (TextureFormat::Bc4, false),
+                81 => (TextureFormat::Bc4Signed, false),
+                82 | 83 => (TextureFormat::Bc5, false),
+                84 => (TextureFormat::Bc5Signed, false),
+                87 | 90 => (TextureFormat::Bgra8, false),
+                94 | 95 => (TextureFormat::Bc6hUnsigned, false),
+                96 => (TextureFormat::Bc6hSigned, false),
+                97 | 98 => (TextureFormat::Bc7, false),
+                99 => (TextureFormat::Bc7, true),
+                _ => {
+                    return Err(TextureError::Unsupported(
+                        "an unsupported DXGI pixel format",
+                    ));
+                }
             }
+        } else if code == fourcc(*b"DXT1") {
+            (TextureFormat::Bc1, false)
+        } else if code == fourcc(*b"DXT2") || code == fourcc(*b"DXT3") {
+            (TextureFormat::Bc2, false)
+        } else if code == fourcc(*b"DXT4") || code == fourcc(*b"DXT5") {
+            (TextureFormat::Bc3, false)
+        } else if code == fourcc(*b"ATI1") || code == fourcc(*b"BC4U") {
+            (TextureFormat::Bc4, false)
+        } else if code == fourcc(*b"BC4S") {
+            (TextureFormat::Bc4Signed, false)
+        } else if code == fourcc(*b"ATI2") || code == fourcc(*b"BC5U") {
+            (TextureFormat::Bc5, false)
+        } else if code == fourcc(*b"BC5S") {
+            (TextureFormat::Bc5Signed, false)
+        } else if code == D3DFMT_A16B16G16R16F {
+            (TextureFormat::Rgba16F, false)
+        } else {
+            return Err(TextureError::Unsupported(
+                "an unsupported FourCC pixel format",
+            ));
         }
-        match dxgi {
-            70 | 71 => (TextureFormat::Bc1, false),
-            72 => (TextureFormat::Bc1, true),
-            73 | 74 => (TextureFormat::Bc2, false),
-            75 => (TextureFormat::Bc2, true),
-            76 | 77 => (TextureFormat::Bc3, false),
-            78 => (TextureFormat::Bc3, true),
-            79 | 80 => (TextureFormat::Bc4, false),
-            81 => (TextureFormat::Bc4Signed, false),
-            82 | 83 => (TextureFormat::Bc5, false),
-            84 => (TextureFormat::Bc5Signed, false),
-            94 | 95 => (TextureFormat::Bc6hUnsigned, false),
-            96 => (TextureFormat::Bc6hSigned, false),
-            97 | 98 => (TextureFormat::Bc7, false),
-            99 => (TextureFormat::Bc7, true),
-            _ => {
-                return Err(TextureError::Unsupported(
-                    "a DXGI format other than BC1 to BC7",
-                ));
-            }
+    } else if desc[19] & DDPF_RGB != 0 && desc[21] == 32 {
+        let (r_mask, g_mask, b_mask, a_mask) = (desc[22], desc[23], desc[24], desc[25]);
+        let has_alpha = (desc[19] & DDPF_ALPHAPIXELS != 0) && a_mask != 0;
+        if (r_mask, g_mask, b_mask) == (0x0000_00FF, 0x0000_FF00, 0x00FF_0000)
+            && (!has_alpha || a_mask == 0xFF00_0000)
+        {
+            fill_opaque_alpha = !has_alpha;
+            (TextureFormat::Rgba8, false)
+        } else if (r_mask, g_mask, b_mask) == (0x00FF_0000, 0x0000_FF00, 0x0000_00FF)
+            && (!has_alpha || a_mask == 0xFF00_0000)
+        {
+            fill_opaque_alpha = !has_alpha;
+            (TextureFormat::Bgra8, false)
+        } else {
+            return Err(TextureError::Unsupported(
+                "an unsupported 32-bit RGB bitmask",
+            ));
         }
-    } else if code == fourcc(*b"DXT1") {
-        (TextureFormat::Bc1, false)
-    } else if code == fourcc(*b"DXT2") || code == fourcc(*b"DXT3") {
-        (TextureFormat::Bc2, false)
-    } else if code == fourcc(*b"DXT4") || code == fourcc(*b"DXT5") {
-        (TextureFormat::Bc3, false)
-    } else if code == fourcc(*b"ATI1") || code == fourcc(*b"BC4U") {
-        (TextureFormat::Bc4, false)
-    } else if code == fourcc(*b"BC4S") {
-        (TextureFormat::Bc4Signed, false)
-    } else if code == fourcc(*b"ATI2") || code == fourcc(*b"BC5U") {
-        (TextureFormat::Bc5, false)
-    } else if code == fourcc(*b"BC5S") {
-        (TextureFormat::Bc5Signed, false)
     } else {
         return Err(TextureError::Unsupported(
-            "a FourCC other than DXT1 to DXT5, ATI1, ATI2, BC4S and BC5S",
+            "an unsupported uncompressed DDS pixel format",
         ));
     };
 
     // (Only the old header can leave faces of a cube map out.)
-    if code != fourcc(*b"DX10")
-        && cube
-        && desc[27] & DDSCAPS2_CUBEMAP_ALLFACES != DDSCAPS2_CUBEMAP_ALLFACES
+    if !is_dx10_header && cube && desc[27] & DDSCAPS2_CUBEMAP_ALLFACES != DDSCAPS2_CUBEMAP_ALLFACES
     {
         return Err(TextureError::Unsupported(
             "a cube map without all six faces",
         ));
     }
 
+    let mip_count = if desc[1] & DDSD_MIPMAPCOUNT != 0 {
+        desc[6]
+    } else {
+        1
+    };
+
     let texture = texture_from_header(
-        format,
-        srgb,
-        width,
-        height,
-        depth,
-        layers,
-        cube,
-        if desc[1] & DDSD_MIPMAPCOUNT != 0 {
-            desc[6]
-        } else {
-            1
-        },
-        max_bytes,
+        format, srgb, width, height, depth, layers, cube, mip_count, max_bytes,
     )?;
-    Ok((texture, 4 + reader.at))
+
+    let mut level0_row_pitch = None;
+    if let Some(bpp) = format.bytes_per_pixel()
+        && desc[1] & DDSD_PITCH != 0
+        && desc[4] != 0
+    {
+        let tight_row = usize::try_from(width)
+            .ok()
+            .and_then(|w| w.checked_mul(bpp))
+            .ok_or(TextureError::Unsupported(
+                "the texture is too large for memory",
+            ))?;
+        let pitch = usize::try_from(desc[4])
+            .map_err(|_| TextureError::Unsupported("the texture is too large for memory"))?;
+        if pitch < tight_row {
+            return Err(TextureError::Invalid(
+                "row pitch is smaller than width * bytes_per_pixel",
+            ));
+        }
+        if pitch > tight_row {
+            if texture.levels.len() > 1 {
+                return Err(TextureError::Unsupported(
+                    "padded row pitch on mipmapped DDS textures",
+                ));
+            }
+            level0_row_pitch = Some(pitch);
+        }
+    }
+
+    Ok(ParsedDdsHeader {
+        texture,
+        data_offset: 4 + reader.at,
+        level0_row_pitch,
+        fill_opaque_alpha,
+    })
 }
 
-/// Reads a `.dds` file: a texture in BC1, BC2, BC3, BC4, BC5 (unsigned or signed), BC6H or BC7,
-/// with its mip levels; a cube map, a texture array, an array of cube maps or a volume texture
-/// as well as a plain one, capped at [`MAX_TEXTURE_BYTES`] ([`read_with_limit`] for a custom
-/// budget). (The old FourCCs `DXT2` and `DXT4` are BC2 and BC3 with the colours multiplied by
-/// alpha; they are read as BC2 and BC3, and that the colours are multiplied is not kept.)
+fn apply_opaque_alpha(levels: &mut [Vec<u8>]) {
+    for level in levels {
+        for px in level.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+    }
+}
+
+/// Reads a `.dds` file: a texture in BC1–BC7 or uncompressed `Rgba8`, `Srgba8`, `Bgra8`,
+/// `Rgba16F`, `R8` or `Rg8`, with its mip levels; a cube map, a texture array, an array of cube
+/// maps or a volume texture as well as a plain one, capped at [`MAX_TEXTURE_BYTES`]
+/// ([`read_with_limit`] for a custom budget).
 ///
 /// # Errors
 ///
@@ -364,7 +514,8 @@ pub fn read(file: &[u8]) -> Result<Texture, TextureError> {
     read_with_limit(file, MAX_TEXTURE_BYTES)
 }
 
-/// Reads a `.dds` file, rejecting textures whose total unpacked block data exceeds `max_bytes`.
+/// Reads a `.dds` file, rejecting textures whose total unpacked pixel/block data exceeds
+/// `max_bytes`.
 ///
 /// # Errors
 ///
@@ -373,7 +524,13 @@ pub fn read_with_limit(file: &[u8], max_bytes: usize) -> Result<Texture, Texture
     if file.len() < 4 || &file[..4] != b"DDS " {
         return Err(TextureError::Invalid("no DDS signature"));
     }
-    let (mut texture, mut at) = parse_header(&file[4..], max_bytes)?;
+    let ParsedDdsHeader {
+        mut texture,
+        data_offset: mut at,
+        level0_row_pitch,
+        fill_opaque_alpha,
+    } = parse_header(&file[4..], max_bytes)?;
+
     let mut take = |size: usize| -> Result<&[u8], TextureError> {
         let blocks = at
             .checked_add(size)
@@ -382,7 +539,30 @@ pub fn read_with_limit(file: &[u8], max_bytes: usize) -> Result<Texture, Texture
         at += size;
         Ok(blocks)
     };
-    if texture.depth != 0 {
+
+    if let Some(pitch) = level0_row_pitch {
+        let bpp = texture.format.bytes_per_pixel().unwrap_or(4);
+        let tight_row = (texture.width as usize) * bpp;
+        let rows_per_image = texture.height as usize;
+        let images = texture
+            .checked_images_per_level(0)
+            .ok_or(TextureError::Unsupported(
+                "the texture is too large for memory",
+            ))?;
+        let cap = texture
+            .checked_level_bytes(0)
+            .ok_or(TextureError::Unsupported(
+                "the texture is too large for memory",
+            ))?;
+        let mut out = Vec::with_capacity(cap);
+        for _ in 0..images {
+            for _ in 0..rows_per_image {
+                let row = take(pitch)?;
+                out.extend_from_slice(&row[..tight_row]);
+            }
+        }
+        texture.levels[0] = out;
+    } else if texture.depth != 0 {
         for level in 0..texture.levels.len() {
             let size = texture
                 .checked_level_bytes(level)
@@ -417,6 +597,10 @@ pub fn read_with_limit(file: &[u8], max_bytes: usize) -> Result<Texture, Texture
             }
         }
     }
+
+    if fill_opaque_alpha {
+        apply_opaque_alpha(&mut texture.levels);
+    }
     Ok(texture)
 }
 
@@ -428,6 +612,7 @@ pub fn read_with_limit(file: &[u8], max_bytes: usize) -> Result<Texture, Texture
 /// Propagates I/O errors from `reader` (converting `UnexpectedEof` into `InvalidData`), and
 /// wraps any [`TextureError`] in `std::io::ErrorKind::InvalidData`.
 #[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub fn read_from(reader: impl std::io::Read) -> std::io::Result<Texture> {
     read_from_with_limit(reader, MAX_TEXTURE_BYTES)
 }
@@ -438,6 +623,8 @@ pub fn read_from(reader: impl std::io::Read) -> std::io::Result<Texture> {
 ///
 /// As [`read_from`], with `max_bytes` in place of [`MAX_TEXTURE_BYTES`].
 #[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+#[allow(clippy::too_many_lines)]
 pub fn read_from_with_limit(
     mut reader: impl std::io::Read,
     max_bytes: usize,
@@ -468,7 +655,13 @@ pub fn read_from_with_limit(
 
     let mut header_buf = [0u8; 144];
     read_exact_or_short(&mut reader, &mut header_buf[..124])?;
-    let is_dx10 = &header_buf[80..84] == b"DX10";
+    let pf_flags = u32::from_le_bytes([
+        header_buf[76],
+        header_buf[77],
+        header_buf[78],
+        header_buf[79],
+    ]);
+    let is_dx10 = (pf_flags & DDPF_FOURCC != 0) && &header_buf[80..84] == b"DX10";
     let header_len = if is_dx10 {
         read_exact_or_short(&mut reader, &mut header_buf[124..144])?;
         144
@@ -476,9 +669,40 @@ pub fn read_from_with_limit(
         124
     };
 
-    let (mut texture, _) =
-        parse_header(&header_buf[..header_len], max_bytes).map_err(invalid_data)?;
-    if texture.depth != 0 {
+    let ParsedDdsHeader {
+        mut texture,
+        data_offset: _,
+        level0_row_pitch,
+        fill_opaque_alpha,
+    } = parse_header(&header_buf[..header_len], max_bytes).map_err(invalid_data)?;
+
+    if let Some(pitch) = level0_row_pitch {
+        let bpp = texture.format.bytes_per_pixel().unwrap_or(4);
+        let tight_row = (texture.width as usize) * bpp;
+        let pad_len = pitch - tight_row;
+        let rows_per_image = texture.height as usize;
+        let images = texture.checked_images_per_level(0).ok_or_else(|| {
+            invalid_data(TextureError::Unsupported(
+                "the texture is too large for memory",
+            ))
+        })?;
+        let size = texture.checked_level_bytes(0).ok_or_else(|| {
+            invalid_data(TextureError::Unsupported(
+                "the texture is too large for memory",
+            ))
+        })?;
+        let mut buf = vec![0u8; size];
+        let mut pad_buf = vec![0u8; pad_len];
+        let mut cursor = 0usize;
+        for _ in 0..images {
+            for _ in 0..rows_per_image {
+                read_exact_or_short(&mut reader, &mut buf[cursor..cursor + tight_row])?;
+                read_exact_or_short(&mut reader, &mut pad_buf)?;
+                cursor += tight_row;
+            }
+        }
+        texture.levels[0] = buf;
+    } else if texture.depth != 0 {
         for level in 0..texture.levels.len() {
             let size = texture.checked_level_bytes(level).ok_or_else(|| {
                 invalid_data(TextureError::Unsupported(
@@ -518,6 +742,10 @@ pub fn read_from_with_limit(
             }
         }
     }
+
+    if fill_opaque_alpha {
+        apply_opaque_alpha(&mut texture.levels);
+    }
     Ok(texture)
 }
 
@@ -541,7 +769,7 @@ mod tests {
     ) -> Texture {
         let mut texture = Texture {
             format,
-            srgb: false,
+            srgb: matches!(format, TextureFormat::Srgba8),
             width,
             height,
             depth,
@@ -577,10 +805,18 @@ mod tests {
             TextureFormat::Bc2,
             TextureFormat::Bc3,
             TextureFormat::Bc4,
+            TextureFormat::Bc4Signed,
             TextureFormat::Bc5,
+            TextureFormat::Bc5Signed,
             TextureFormat::Bc6hUnsigned,
             TextureFormat::Bc6hSigned,
             TextureFormat::Bc7,
+            TextureFormat::Rgba8,
+            TextureFormat::Srgba8,
+            TextureFormat::Bgra8,
+            TextureFormat::Rgba16F,
+            TextureFormat::R8,
+            TextureFormat::Rg8,
         ] {
             for levels in [1, 2, 4] {
                 for srgb in [false, true] {
@@ -589,8 +825,8 @@ mod tests {
                         out.srgb = srgb;
                         let file = write(&out, dx10).unwrap();
                         let back = read(&file).unwrap();
-                        // sRGB is kept where the format can be.
-                        out.srgb = srgb && format.can_be_srgb();
+                        out.srgb = (srgb && format.can_be_srgb())
+                            || matches!(format, TextureFormat::Srgba8);
                         assert_eq!(back, out, "{format:?} {levels} {srgb} {dx10}");
                     }
                 }
@@ -604,13 +840,17 @@ mod tests {
             TextureFormat::Bc1,
             TextureFormat::Bc3,
             TextureFormat::Bc6hUnsigned,
+            TextureFormat::Rgba8,
+            TextureFormat::Bgra8,
+            TextureFormat::Rgba16F,
+            TextureFormat::R8,
+            TextureFormat::Rg8,
         ] {
             for (width, height, depth, layers, cube) in SHAPES {
                 for levels in [1, 3] {
                     for dx10 in [false, true] {
                         let mut out = shaped(format, levels, width, height, depth, layers, cube);
                         let back = read(&write(&out, dx10).unwrap()).unwrap();
-                        // (A .dds file cannot say that one texture is an array.)
                         if layers == 1 {
                             out.layers = 0;
                         }
@@ -621,6 +861,45 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn legacy_rgba_and_bgra_bitmask_with_custom_pitch_roundtrip() {
+        // Construct a legacy DDPF_RGB BGRA8 3x2 DDS with custom 16-byte row pitch (width*4 = 12, +4 pad)
+        // and no alpha mask (X8R8G8B8), checking both slice `read` and streaming `read_from`.
+        let tex = shaped(TextureFormat::Bgra8, 1, 3, 2, 0, 0, false);
+        let mut raw = write(&tex, false).unwrap();
+        // Verify legacy header has DDPF_RGB | DDPF_ALPHAPIXELS and DDSD_PITCH = 12, no DX10 magic.
+        assert_eq!(raw.len(), 128 + 3 * 2 * 4);
+        assert_ne!(&raw[84..88], b"DX10");
+        assert_eq!(u32::from_le_bytes(raw[20..24].try_into().unwrap()), 12);
+
+        // Rewrite with 20-byte pitch and zero alpha mask (X8R8G8B8).
+        raw[20..24].copy_from_slice(&20u32.to_le_bytes());
+        raw[80..84].copy_from_slice(&DDPF_RGB.to_le_bytes());
+        raw[104..108].copy_from_slice(&0u32.to_le_bytes());
+        let row0 = [10u8, 20, 30, 7, 40, 50, 60, 8, 70, 80, 90, 9];
+        let row1 = [11u8, 21, 31, 1, 41, 51, 61, 2, 71, 81, 91, 3];
+        raw.truncate(128);
+        raw.extend_from_slice(&row0);
+        raw.extend_from_slice(&[0xAA; 8]);
+        raw.extend_from_slice(&row1);
+        raw.extend_from_slice(&[0xBB; 8]);
+
+        let parsed = read(&raw).unwrap();
+        assert_eq!(parsed.format, TextureFormat::Bgra8);
+        assert_eq!(
+            parsed.levels[0],
+            [
+                10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 11, 21, 31, 255, 41, 51, 61,
+                255, 71, 81, 91, 255
+            ]
+        );
+        #[cfg(feature = "std")]
+        {
+            let streamed = read_from(std::io::Cursor::new(&raw)).unwrap();
+            assert_eq!(streamed, parsed);
         }
     }
 

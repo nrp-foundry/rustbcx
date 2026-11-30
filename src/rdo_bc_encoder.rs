@@ -18,6 +18,10 @@
 //! with its debug output, and the second unpacking of BC7 with `bc7decomp_ref` that its
 //! `unpack_blocks` checks the first against.
 
+use alloc::vec;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
 use crate::bc2;
 use crate::bc7decomp::{self, ColorRgba};
 use crate::bc7e::{self, Bc7e};
@@ -26,7 +30,6 @@ use crate::ert::{self, ReduceEntropyParams};
 use crate::image::Image;
 use crate::parallel;
 use crate::rgbcx::{self, Bc1ApproxMode, Rgbcx};
-use std::sync::atomic::{AtomicU32, Ordering};
 
 /// The block formats the encoder makes: the C++'s `m_dxgi_format`, plus BC2
 /// ([`crate::bc2`]) and signed BC4/BC5 (`BC4_SNORM`, `BC5_SNORM`).
@@ -387,7 +390,7 @@ pub(crate) fn finalize_block_mse_scales(
             scratch[(x + y * vis.width) as usize] = m as u8;
         }
     }
-    std::mem::swap(&mut vis.values, &mut scratch);
+    core::mem::swap(&mut vis.values, &mut scratch);
 
     for _pass in 0..32 {
         scratch.copy_from_slice(&vis.values);
@@ -408,7 +411,7 @@ pub(crate) fn finalize_block_mse_scales(
                 }
             }
         }
-        std::mem::swap(&mut vis.values, &mut scratch);
+        core::mem::swap(&mut vis.values, &mut scratch);
     }
 
     let mut orig = scratch;
@@ -623,8 +626,8 @@ pub enum EncodeError {
     BadChannel(u32),
 }
 
-impl std::fmt::Display for EncodeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             EncodeError::NoImage => f.write_str("there is no image to pack, or it has no blocks"),
             EncodeError::NoMode => f.write_str("the settings leave no mode that can pack a block"),
@@ -638,7 +641,7 @@ impl std::fmt::Display for EncodeError {
     }
 }
 
-impl std::error::Error for EncodeError {}
+impl core::error::Error for EncodeError {}
 
 /// The encoder of an image: `rdo_bc_encoder`. [`RdoBcEncoder::init`] it with an image and
 /// settings, [`RdoBcEncoder::encode`], and take the [`RdoBcEncoder::blocks`].
@@ -667,8 +670,8 @@ pub struct RdoBcEncoder {
     bc7e_encoder: Bc7e,
 }
 
-impl std::fmt::Debug for RdoBcEncoder {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for RdoBcEncoder {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("RdoBcEncoder")
             .field("params", &self.params)
             .field("orig_width", &self.orig_width)
@@ -837,7 +840,7 @@ impl RdoBcEncoder {
 
     /// Takes the packed blocks out of the encoder without dropping its cached lookup tables.
     pub(crate) fn take_blocks(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.packed_image)
+        core::mem::take(&mut self.packed_image)
     }
 
     /// The format packed.
@@ -1077,17 +1080,17 @@ impl RdoBcEncoder {
             return Ok(());
         }
         let threads = parallel::worker_count(self.params.threads);
-        let mut packed_image = std::mem::take(&mut self.packed_image);
+        let mut packed_image = core::mem::take(&mut self.packed_image);
         let this = &*self;
         let rows: Vec<(u32, &mut [u8])> = packed_image
             .chunks_exact_mut(row_bytes)
             .enumerate()
             .map(|(by, row)| (by as u32, row))
             .collect();
-        let failed = std::sync::atomic::AtomicBool::new(false);
+        let failed = AtomicBool::new(false);
         parallel::for_each(rows, threads, |(by, row)| {
             if this.encode_row(by, row).is_err() {
-                failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                failed.store(true, Ordering::Relaxed);
             }
         });
         self.packed_image = packed_image;

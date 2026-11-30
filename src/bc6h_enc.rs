@@ -22,6 +22,7 @@
 
 use crate::bc6h::float_to_half;
 use crate::bc6h_enc_tables::{DESC, FIX_UP, PARTITION_TABLE, field};
+use crate::lanes::{F4, I4};
 use core::cmp::Ordering;
 
 /// A pixel: red, green, blue and alpha as floats (`HDRColorA`). The alpha is not used.
@@ -380,10 +381,10 @@ fn optimize_rgb(points: &[HdrColorA; 16], steps: u32, index: &[usize]) -> ([f32;
     }
 
     if i_dir_max & 2 != 0 {
-        std::mem::swap(&mut x[1], &mut y[1]);
+        core::mem::swap(&mut x[1], &mut y[1]);
     }
     if i_dir_max & 1 != 0 {
-        std::mem::swap(&mut x[2], &mut y[2]);
+        core::mem::swap(&mut x[2], &mut y[2]);
     }
 
     // Two color block.. no need to root-find
@@ -725,6 +726,96 @@ fn generate_palette_quantized(
     }
 }
 
+/// Evaluates palette index selection and squared RGB error 4 pixels at a time via [`F4`]/[`I4`],
+/// preserving the exact unimodal early-out (`if err > best_err { break; }`) and left-to-right
+/// float accumulation order of `bc6h_enc.h`.
+#[inline]
+fn eval_palette_colors(
+    colors: &[IntColor],
+    palette: &[IntColor; BC6H_MAX_INDICES],
+    num_indices: usize,
+    mut out_indices: Option<&mut [usize]>,
+) -> f32 {
+    let mut pal_f = [[0.0f32; 3]; BC6H_MAX_INDICES];
+    for j in 0..num_indices {
+        pal_f[j] = [
+            palette[j][0] as f32,
+            palette[j][1] as f32,
+            palette[j][2] as f32,
+        ];
+    }
+
+    let mut tot_err = 0.0f32;
+    let (chunks, remainder) = colors.as_chunks::<4>();
+    for (chunk_idx, chunk) in chunks.iter().enumerate() {
+        let pr = I4::from_array([chunk[0][0], chunk[1][0], chunk[2][0], chunk[3][0]]).to_f4();
+        let pg = I4::from_array([chunk[0][1], chunk[1][1], chunk[2][1], chunk[3][1]]).to_f4();
+        let pb = I4::from_array([chunk[0][2], chunk[1][2], chunk[2][2], chunk[3][2]]).to_f4();
+
+        let norm4 = |pal: &[f32; 3]| -> F4 {
+            let dr = pr.sub(F4::splat(pal[0]));
+            let dg = pg.sub(F4::splat(pal[1]));
+            let db = pb.sub(F4::splat(pal[2]));
+            dr.mul(dr).add(dg.mul(dg)).add(db.mul(db))
+        };
+
+        let mut best_err = norm4(&pal_f[0]);
+        let mut best_idx = I4::splat(0);
+        let mut active = F4::splat(0.0).where_less(best_err, I4::splat(-1), I4::splat(0));
+
+        let mut j = 1usize;
+        while j < num_indices {
+            if active.to_array() == [0; 4] {
+                break;
+            }
+            let err = norm4(&pal_f[j]);
+            let still_going = best_err.where_less(err, I4::splat(0), I4::splat(-1));
+            active = active.bitand(still_going);
+            let improved = active.bitand(err.where_less(best_err, I4::splat(-1), I4::splat(0)));
+            best_err = improved.select_f4(err, best_err);
+            best_idx = improved.select_i4(I4::splat(j as i32), best_idx);
+            active =
+                active.bitand(F4::splat(0.0).where_less(best_err, I4::splat(-1), I4::splat(0)));
+            j += 1;
+        }
+
+        for lane_err in best_err.to_array() {
+            tot_err += lane_err;
+        }
+        if let Some(indices) = out_indices.as_deref_mut() {
+            let idx_arr = best_idx.to_array();
+            let base = chunk_idx * 4;
+            for lane in 0..4 {
+                indices[base + lane] = idx_arr[lane] as usize;
+            }
+        }
+    }
+
+    let rem_base = chunks.len() * 4;
+    for (rem_i, color) in remainder.iter().enumerate() {
+        let mut best_err = norm(color, &palette[0]);
+        let mut best_idx = 0usize;
+        let mut j = 1usize;
+        while j < num_indices && best_err > 0.0 {
+            let err = norm(color, &palette[j]);
+            if err > best_err {
+                break;
+            }
+            if err < best_err {
+                best_err = err;
+                best_idx = j;
+            }
+            j += 1;
+        }
+        tot_err += best_err;
+        if let Some(indices) = out_indices.as_deref_mut() {
+            indices[rem_base + rem_i] = best_idx;
+        }
+    }
+
+    tot_err
+}
+
 // given a collection of colors and quantized endpoints, generate
 // a palette, choose best entries, and return a single toterr
 /// `D3DX_BC6H::MapColorsQuantized`
@@ -732,27 +823,7 @@ fn map_colors_quantized(ep: &EncodeParams, colors: &[IntColor], end_pts: &IntEnd
     let num_indices = 1usize << ep.info().index_prec;
     let mut palette = [[0i32; 3]; BC6H_MAX_INDICES];
     generate_palette_quantized(ep, end_pts, &mut palette);
-
-    let mut tot_err = 0.0f32;
-    for color in colors {
-        // Compute ErrorMetricRGB
-        let mut best_err = norm(color, &palette[0]);
-
-        let mut j = 1;
-        while j < num_indices && best_err > 0.0 {
-            // Compute ErrorMetricRGB
-            let err = norm(color, &palette[j]);
-            if err > best_err {
-                break; // error increased, so we're done searching
-            }
-            if err < best_err {
-                best_err = err;
-            }
-            j += 1;
-        }
-        tot_err += best_err;
-    }
-    tot_err
+    eval_palette_colors(colors, &palette, num_indices, None)
 }
 
 /// `D3DX_BC6H::PerturbOne`
@@ -917,7 +988,7 @@ fn swap_indices(
         debug_assert_eq!(usize::from(PARTITION_TABLE[partitions][ep.shape][i]), p);
         if indices[i] & high_index_bit != 0 {
             // high bit is set, swap the aEndPts and indices for this region
-            std::mem::swap(&mut end_pts[p].a, &mut end_pts[p].b);
+            core::mem::swap(&mut end_pts[p].a, &mut end_pts[p].b);
 
             for j in 0..BC6H_NUM_PIXELS_PER_BLOCK {
                 if usize::from(PARTITION_TABLE[partitions][ep.shape][j]) == p {
@@ -947,24 +1018,31 @@ fn assign_indices(
         tot_err[p] = 0.0;
     }
 
-    for i in 0..BC6H_NUM_PIXELS_PER_BLOCK {
-        let region = usize::from(PARTITION_TABLE[partitions][ep.shape][i]);
-        let mut best_err = norm(&ep.i_pixels[i], &palette[region][0]);
-        indices[i] = 0;
-
-        let mut j = 1;
-        while j < num_indices && best_err > 0.0 {
-            let err = norm(&ep.i_pixels[i], &palette[region][j]);
-            if err > best_err {
-                break; // error increased, so we're done searching
+    if partitions == 0 {
+        tot_err[0] = eval_palette_colors(&ep.i_pixels, &palette[0], num_indices, Some(indices));
+    } else {
+        for p in 0..=partitions {
+            let mut region_colors = [[0i32; 3]; BC6H_NUM_PIXELS_PER_BLOCK];
+            let mut region_slots = [0usize; BC6H_NUM_PIXELS_PER_BLOCK];
+            let mut region_indices = [0usize; BC6H_NUM_PIXELS_PER_BLOCK];
+            let mut np = 0usize;
+            for i in 0..BC6H_NUM_PIXELS_PER_BLOCK {
+                if usize::from(PARTITION_TABLE[partitions][ep.shape][i]) == p {
+                    region_colors[np] = ep.i_pixels[i];
+                    region_slots[np] = i;
+                    np += 1;
+                }
             }
-            if err < best_err {
-                best_err = err;
-                indices[i] = j;
+            tot_err[p] = eval_palette_colors(
+                &region_colors[..np],
+                &palette[p],
+                num_indices,
+                Some(&mut region_indices[..np]),
+            );
+            for k in 0..np {
+                indices[region_slots[k]] = region_indices[k];
             }
-            j += 1;
         }
-        tot_err[region] += best_err;
     }
 }
 
@@ -1116,24 +1194,11 @@ fn map_colors(ep: &EncodeParams, region: usize, index: &[usize]) -> f32 {
     let mut palette = [[0i32; 3]; BC6H_MAX_INDICES];
     generate_palette_unquantized(ep, region, &mut palette);
 
-    let mut total_err = 0.0f32;
-    for &i in index {
-        let mut best_err = norm(&ep.i_pixels[i], &palette[0]);
-        let mut j = 1;
-        while j < num_indices && best_err > 0.0 {
-            let err = norm(&ep.i_pixels[i], &palette[j]);
-            if err > best_err {
-                break; // error increased, so we're done searching
-            }
-            if err < best_err {
-                best_err = err;
-            }
-            j += 1;
-        }
-        total_err += best_err;
+    let mut colors = [[0i32; 3]; BC6H_NUM_PIXELS_PER_BLOCK];
+    for (dst, &i) in colors.iter_mut().zip(index) {
+        *dst = ep.i_pixels[i];
     }
-
-    total_err
+    eval_palette_colors(&colors[..index.len()], &palette, num_indices, None)
 }
 
 /// `D3DX_BC6H::RoughMSE`

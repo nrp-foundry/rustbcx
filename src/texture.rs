@@ -6,6 +6,10 @@
 //!
 //! (The crate's own: `bc7enc_rdo` stops at the blocks of one image.)
 
+use alloc::{vec, vec::Vec};
+#[cfg(feature = "std")]
+use std::path::Path;
+
 use crate::bc2;
 use crate::bc6h::{self, Bc6hEncSettings, RgbHalf};
 use crate::bc6h_enc;
@@ -13,63 +17,114 @@ use crate::bc7decomp;
 #[cfg(feature = "dds")]
 use crate::dds;
 use crate::ert::{self, ReduceEntropyParams};
-use crate::image::{HdrImage, Image, MipFilter, checked_pixel_count};
+use crate::image::{HdrImage, Image, checked_pixel_count};
+pub use crate::image::{MipFilter, MipOptions};
 #[cfg(feature = "ktx")]
 use crate::ktx;
 use crate::parallel;
 use crate::rdo_bc_encoder::{
-    BlockFormat, BlockMask, RdoBcEncoder, RdoBcParams, finalize_block_mse_scales,
+    BlockFormat, BlockMask, EncodeError, RdoBcEncoder, RdoBcParams, finalize_block_mse_scales,
 };
 use crate::rgbcx::{self, Bc1ApproxMode};
-#[cfg(feature = "std")]
-use std::path::Path;
 
 /// Default upper bound (512 MiB) on total unpacked block bytes when reading `.dds`, `.ktx` and
 /// `.ktx2` files, preventing tiny supercompressed headers from triggering multi-gigabyte
 /// allocations. Pass a custom limit to [`read_with_limit`] or [`Texture::from_file_bytes_with_limit`].
 pub const MAX_TEXTURE_BYTES: usize = 512 * 1024 * 1024;
 
-/// The block formats a texture can be in.
+/// The block-compressed and uncompressed pixel formats a [`Texture`] can hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextureFormat {
-    /// RGB, 8 bytes a block.
+    /// RGB, 8 bytes a 4×4 block.
     Bc1,
-    /// RGB with alpha of four bits a pixel, 16 bytes a block.
+    /// RGB with alpha of four bits a pixel, 16 bytes a 4×4 block.
     Bc2,
-    /// RGB with alpha, 16 bytes a block.
+    /// RGB with alpha, 16 bytes a 4×4 block.
     Bc3,
-    /// One unsigned channel (`BC4_UNORM`), 8 bytes a block.
+    /// One unsigned channel (`BC4_UNORM`), 8 bytes a 4×4 block.
     Bc4,
-    /// One signed channel (`BC4_SNORM`), 8 bytes a block.
+    /// One signed channel (`BC4_SNORM`), 8 bytes a 4×4 block.
     Bc4Signed,
-    /// Two unsigned channels (`BC5_UNORM`), 16 bytes a block.
+    /// Two unsigned channels (`BC5_UNORM`), 16 bytes a 4×4 block.
     Bc5,
-    /// Two signed channels (`BC5_SNORM`), 16 bytes a block.
+    /// Two signed channels (`BC5_SNORM`), 16 bytes a 4×4 block.
     Bc5Signed,
-    /// HDR RGB, values of zero and above, 16 bytes a block.
+    /// HDR RGB, values of zero and above, 16 bytes a 4×4 block.
     Bc6hUnsigned,
-    /// HDR RGB, values of either sign, 16 bytes a block.
+    /// HDR RGB, values of either sign, 16 bytes a 4×4 block.
     Bc6hSigned,
-    /// RGB or RGBA, 16 bytes a block.
+    /// RGB or RGBA, 16 bytes a 4×4 block.
     Bc7,
+    /// Uncompressed 8-bit linear RGBA (`R8G8B8A8_UNORM`), 4 bytes a pixel.
+    Rgba8,
+    /// Uncompressed 8-bit sRGB RGBA (`R8G8B8A8_SRGB`), 4 bytes a pixel.
+    Srgba8,
+    /// Uncompressed 8-bit linear BGRA (`B8G8R8A8_UNORM`), 4 bytes a pixel.
+    Bgra8,
+    /// Uncompressed 16-bit half-float RGBA (`R16G16B16A16_SFLOAT`), 8 bytes a pixel.
+    Rgba16F,
+    /// Uncompressed 8-bit single-channel red (`R8_UNORM`), 1 byte a pixel.
+    R8,
+    /// Uncompressed 8-bit two-channel red-green (`R8G8_UNORM`), 2 bytes a pixel.
+    Rg8,
 }
 
 impl TextureFormat {
-    /// The bytes of a block.
+    /// Whether this format uses 4×4 block compression (`Bc1`–`Bc7`).
     #[must_use]
-    pub fn bytes_per_block(self) -> usize {
+    pub const fn is_compressed(&self) -> bool {
+        matches!(
+            self,
+            TextureFormat::Bc1
+                | TextureFormat::Bc2
+                | TextureFormat::Bc3
+                | TextureFormat::Bc4
+                | TextureFormat::Bc4Signed
+                | TextureFormat::Bc5
+                | TextureFormat::Bc5Signed
+                | TextureFormat::Bc6hUnsigned
+                | TextureFormat::Bc6hSigned
+                | TextureFormat::Bc7
+        )
+    }
+
+    /// Bytes per pixel for uncompressed formats (`Some(1 | 2 | 4 | 8)`), or `None` for 4×4
+    /// block-compressed formats.
+    #[must_use]
+    pub const fn bytes_per_pixel(&self) -> Option<usize> {
         match self {
-            TextureFormat::Bc1 | TextureFormat::Bc4 | TextureFormat::Bc4Signed => 8,
-            _ => 16,
+            TextureFormat::R8 => Some(1),
+            TextureFormat::Rg8 => Some(2),
+            TextureFormat::Rgba8 | TextureFormat::Srgba8 | TextureFormat::Bgra8 => Some(4),
+            TextureFormat::Rgba16F => Some(8),
+            _ => None,
         }
     }
 
-    /// Whether a file can mark the format as sRGB: BC1, BC2, BC3 and BC7.
+    /// Bytes per fundamental texel block (`8` or `16` for 4×4 BC blocks; `bytes_per_pixel` for
+    /// 1×1 uncompressed formats).
     #[must_use]
-    pub fn can_be_srgb(self) -> bool {
+    pub const fn bytes_per_block(self) -> usize {
+        if let Some(bpp) = self.bytes_per_pixel() {
+            bpp
+        } else {
+            match self {
+                TextureFormat::Bc1 | TextureFormat::Bc4 | TextureFormat::Bc4Signed => 8,
+                _ => 16,
+            }
+        }
+    }
+
+    /// Whether a file can mark the format as sRGB: BC1, BC2, BC3, BC7 and `Srgba8`.
+    #[must_use]
+    pub const fn can_be_srgb(self) -> bool {
         matches!(
             self,
-            TextureFormat::Bc1 | TextureFormat::Bc2 | TextureFormat::Bc3 | TextureFormat::Bc7
+            TextureFormat::Bc1
+                | TextureFormat::Bc2
+                | TextureFormat::Bc3
+                | TextureFormat::Bc7
+                | TextureFormat::Srgba8
         )
     }
 }
@@ -89,18 +144,17 @@ impl From<BlockFormat> for TextureFormat {
     }
 }
 
-/// Error returned when converting an HDR [`TextureFormat`] (`Bc6hUnsigned` or `Bc6hSigned`) to
-/// [`BlockFormat`].
+/// Error returned when converting an HDR or uncompressed [`TextureFormat`] to [`BlockFormat`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct UnsupportedBlockFormat(pub TextureFormat);
 
-impl std::fmt::Display for UnsupportedBlockFormat {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:?} is an HDR format, not an LDR BlockFormat", self.0)
+impl core::fmt::Display for UnsupportedBlockFormat {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{:?} is not an LDR BC BlockFormat", self.0)
     }
 }
 
-impl std::error::Error for UnsupportedBlockFormat {}
+impl core::error::Error for UnsupportedBlockFormat {}
 
 impl TryFrom<TextureFormat> for BlockFormat {
     type Error = UnsupportedBlockFormat;
@@ -115,9 +169,14 @@ impl TryFrom<TextureFormat> for BlockFormat {
             TextureFormat::Bc5 => Ok(BlockFormat::Bc5),
             TextureFormat::Bc5Signed => Ok(BlockFormat::Bc5Signed),
             TextureFormat::Bc7 => Ok(BlockFormat::Bc7),
-            TextureFormat::Bc6hUnsigned | TextureFormat::Bc6hSigned => {
-                Err(UnsupportedBlockFormat(format))
-            }
+            TextureFormat::Bc6hUnsigned
+            | TextureFormat::Bc6hSigned
+            | TextureFormat::Rgba8
+            | TextureFormat::Srgba8
+            | TextureFormat::Bgra8
+            | TextureFormat::Rgba16F
+            | TextureFormat::R8
+            | TextureFormat::Rg8 => Err(UnsupportedBlockFormat(format)),
         }
     }
 }
@@ -148,8 +207,8 @@ pub enum TextureError {
     Unsupported(&'static str),
 }
 
-impl std::fmt::Display for TextureError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for TextureError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             TextureError::Invalid(what) => write!(f, "not a valid texture file: {what}"),
             TextureError::Unsupported(what) => {
@@ -159,7 +218,7 @@ impl std::fmt::Display for TextureError {
     }
 }
 
-impl std::error::Error for TextureError {}
+impl core::error::Error for TextureError {}
 
 /// A packed texture.
 ///
@@ -205,13 +264,13 @@ pub fn max_levels(width: u32, height: u32) -> u32 {
 }
 
 impl Texture {
-    /// A texture of one image with its mip levels, largest first: not sRGB, not a volume, not
-    /// an array, not a cube map.
+    /// A texture of one image with its mip levels, largest first: not a volume, not an array,
+    /// not a cube map (`srgb` is `true` only when `format` is [`TextureFormat::Srgba8`]).
     #[must_use]
     pub fn new(format: TextureFormat, width: u32, height: u32, levels: Vec<Vec<u8>>) -> Texture {
         Texture {
             format,
-            srgb: false,
+            srgb: matches!(format, TextureFormat::Srgba8),
             width,
             height,
             depth: 0,
@@ -219,6 +278,111 @@ impl Texture {
             cube: false,
             levels,
         }
+    }
+
+    /// Constructs a single-level 2D uncompressed [`Texture`] from tightly packed pixel bytes.
+    /// Returns `None` if `format.is_compressed()`, dimensions are zero, or `data.len()` does
+    /// not equal `width * height * bpp`.
+    #[must_use]
+    pub fn from_uncompressed(
+        format: TextureFormat,
+        width: u32,
+        height: u32,
+        data: Vec<u8>,
+    ) -> Option<Texture> {
+        let bpp = format.bytes_per_pixel()?;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let expected = checked_pixel_count(width, height)?.checked_mul(bpp)?;
+        if data.len() != expected {
+            return None;
+        }
+        Some(Texture::new(format, width, height, vec![data]))
+    }
+
+    /// Builds an uncompressed [`TextureFormat::Rgba8`] (or [`TextureFormat::Srgba8`] when `srgb`
+    /// is `true`) [`Texture`] from an [`Image`], optionally generating mip levels down to `1×1`
+    /// with `filter`.
+    #[must_use]
+    pub fn from_image_uncompressed(
+        image: &Image,
+        srgb: bool,
+        generate_mips: bool,
+        filter: MipFilter,
+    ) -> Self {
+        let format = if srgb {
+            TextureFormat::Srgba8
+        } else {
+            TextureFormat::Rgba8
+        };
+        let valid = image.width != 0
+            && image.height != 0
+            && checked_pixel_count(image.width, image.height) == Some(image.pixels.len());
+        if !valid {
+            return Texture {
+                format,
+                srgb,
+                width: image.width,
+                height: image.height,
+                depth: 0,
+                layers: 0,
+                cube: false,
+                levels: Vec::new(),
+            };
+        }
+        let mut levels = Vec::new();
+        levels.push(image.as_rgba8().to_vec());
+        if generate_mips {
+            let mut cur = image.clone();
+            while cur.width > 1 || cur.height > 1 {
+                cur = cur.half_filtered(filter);
+                levels.push(cur.as_rgba8().to_vec());
+            }
+        }
+        Texture {
+            format,
+            srgb,
+            width: image.width,
+            height: image.height,
+            depth: 0,
+            layers: 0,
+            cube: false,
+            levels,
+        }
+    }
+
+    /// Builds an uncompressed [`TextureFormat::Rgba16F`] (`R16G16B16A16_SFLOAT`, alpha `1.0`)
+    /// [`Texture`] from an [`HdrImage`], optionally generating box-filtered mip levels down to
+    /// `1×1`.
+    #[must_use]
+    pub fn from_hdr_uncompressed(hdr: &HdrImage, generate_mips: bool) -> Self {
+        let valid = hdr.width != 0
+            && hdr.height != 0
+            && checked_pixel_count(hdr.width, hdr.height) == Some(hdr.pixels.len());
+        if !valid {
+            return Texture::new(TextureFormat::Rgba16F, hdr.width, hdr.height, Vec::new());
+        }
+        let pack_rgba16f = |img: &HdrImage| -> Vec<u8> {
+            let mut bytes = Vec::with_capacity(img.pixels.len() * 8);
+            for &[r, g, b] in &img.pixels {
+                bytes.extend_from_slice(&r.to_le_bytes());
+                bytes.extend_from_slice(&g.to_le_bytes());
+                bytes.extend_from_slice(&b.to_le_bytes());
+                bytes.extend_from_slice(&0x3C00u16.to_le_bytes());
+            }
+            bytes
+        };
+        let mut levels = Vec::new();
+        levels.push(pack_rgba16f(hdr));
+        if generate_mips {
+            let mut cur = hdr.clone();
+            while cur.width > 1 || cur.height > 1 {
+                cur = cur.half();
+                levels.push(pack_rgba16f(&cur));
+            }
+        }
+        Texture::new(TextureFormat::Rgba16F, hdr.width, hdr.height, levels)
     }
 
     /// The dimensionality and topology (`D2`, `Array`, `Cube`, `CubeArray`, or `Volume`).
@@ -494,7 +658,24 @@ impl Texture {
         std::fs::write(path, file)
     }
 
-    /// Unpacks a level of a BC6H texture, of either kind, to an HDR image of its size: the
+    /// Decodes the first image of `level` into an 8-bit RGBA [`Image`] using
+    /// [`Bc1ApproxMode::Ideal`] for BC1–BC3, supporting both LDR BC formats and uncompressed
+    /// `Rgba8`, `Srgba8`, `Bgra8`, `R8` and `Rg8`. Returns `None` for HDR formats (`Bc6h*`,
+    /// `Rgba16F`) or out-of-range levels.
+    #[must_use]
+    pub fn decode_mip(&self, level: usize) -> Option<Image> {
+        self.unpack_level(level, Bc1ApproxMode::Ideal)
+    }
+
+    /// Decodes the first image of `level` into an [`HdrImage`], supporting `Bc6hUnsigned`,
+    /// `Bc6hSigned` and uncompressed `Rgba16F`. Returns `None` for LDR formats or out-of-range
+    /// levels.
+    #[must_use]
+    pub fn decode_hdr_mip(&self, level: usize) -> Option<HdrImage> {
+        self.unpack_level_hdr(level)
+    }
+
+    /// Unpacks a level of a BC6H or `Rgba16F` texture to an HDR image of its size: the
     /// first image of the level, for a texture with several ([`Texture::unpack_image_hdr`]
     /// for the others). None for the other formats and for a level that is not there or not
     /// whole.
@@ -503,11 +684,24 @@ impl Texture {
         self.unpack_image_hdr(level, 0)
     }
 
-    /// Unpacks one image of a level of a BC6H texture ([`Texture::image`] says how they are
-    /// counted) to an HDR image of its size. None for the other formats and for an image that
-    /// is not there.
+    /// Unpacks one image of a level of a BC6H or `Rgba16F` texture ([`Texture::image`] says how
+    /// they are counted) to an HDR image of its size. None for the other formats and for an
+    /// image that is not there.
     #[must_use]
     pub fn unpack_image_hdr(&self, level: usize, index: usize) -> Option<HdrImage> {
+        if self.format == TextureFormat::Rgba16F {
+            let bytes = self.image(level, index)?;
+            let (width, height) = self.level_size(level);
+            let mut image = HdrImage::try_new(width, height)?;
+            for (dst, px) in image.pixels.iter_mut().zip(bytes.as_chunks::<8>().0) {
+                *dst = [
+                    u16::from_le_bytes([px[0], px[1]]),
+                    u16::from_le_bytes([px[2], px[3]]),
+                    u16::from_le_bytes([px[4], px[5]]),
+                ];
+            }
+            return Some(image);
+        }
         let is_signed = match self.format {
             TextureFormat::Bc6hUnsigned => false,
             TextureFormat::Bc6hSigned => true,
@@ -536,8 +730,8 @@ impl Texture {
     /// Unpacks a level to an image of its size: the first image of the level, for a texture
     /// with several ([`Texture::unpack_image`] for the others). None for the HDR formats (see
     /// [`Texture::unpack_level_hdr`]), for a level that is not there or not whole, and for a BC7
-    /// block of no mode. BC4 unpacks to red and BC5 to red and green, on black (for signed
-    /// `Bc4Signed` / `Bc5Signed`, biased by `+128` into `[0, 255]`; see
+    /// block of no mode. BC4 / `R8` unpack to red and BC5 / `Rg8` to red and green, on black
+    /// (for signed `Bc4Signed` / `Bc5Signed`, biased by `+128` into `[0, 255]`; see
     /// [`Texture::unpack_level_bc4_signed`] and [`Texture::unpack_level_bc5_signed`] for raw
     /// `i8` values).
     #[must_use]
@@ -557,6 +751,36 @@ impl Texture {
     ) -> Option<Image> {
         let blocks = self.image(level, index)?;
         let (width, height) = self.level_size(level);
+        match self.format {
+            TextureFormat::Rgba8 | TextureFormat::Srgba8 => {
+                return Image::from_rgba8(width, height, blocks);
+            }
+            TextureFormat::Bgra8 => {
+                let mut img = Image::try_new(width, height)?;
+                for (dst, px) in img.pixels.iter_mut().zip(blocks.as_chunks::<4>().0) {
+                    *dst = [px[2], px[1], px[0], px[3]];
+                }
+                return Some(img);
+            }
+            TextureFormat::R8 => {
+                let mut img = Image::try_new(width, height)?;
+                for (dst, &r) in img.pixels.iter_mut().zip(blocks) {
+                    *dst = [r, 0, 0, 255];
+                }
+                return Some(img);
+            }
+            TextureFormat::Rg8 => {
+                let mut img = Image::try_new(width, height)?;
+                for (dst, px) in img.pixels.iter_mut().zip(blocks.as_chunks::<2>().0) {
+                    *dst = [px[0], px[1], 0, 255];
+                }
+                return Some(img);
+            }
+            TextureFormat::Rgba16F | TextureFormat::Bc6hUnsigned | TextureFormat::Bc6hSigned => {
+                return None;
+            }
+            _ => {}
+        }
         let (blocks_x, blocks_y) = (width.div_ceil(4), height.div_ceil(4));
         let (padded_w, padded_h) = (blocks_x.checked_mul(4)?, blocks_y.checked_mul(4)?);
         let mut whole = Image::try_new(padded_w, padded_h)?;
@@ -601,7 +825,7 @@ impl Texture {
                         return None;
                     }
                 }
-                TextureFormat::Bc6hUnsigned | TextureFormat::Bc6hSigned => return None,
+                _ => unreachable!("uncompressed and HDR formats handled above"),
             }
             whole.set_block(i as u32 % blocks_x, i as u32 / blocks_x, &pixels);
         }
@@ -711,9 +935,13 @@ pub(crate) fn checked_level_bytes(
 ) -> Option<usize> {
     let w = usize::try_from(shifted(width, level)).ok()?;
     let h = usize::try_from(shifted(height, level)).ok()?;
-    w.div_ceil(4)
-        .checked_mul(h.div_ceil(4))?
-        .checked_mul(format.bytes_per_block())
+    if let Some(bpp) = format.bytes_per_pixel() {
+        w.checked_mul(h)?.checked_mul(bpp)
+    } else {
+        w.div_ceil(4)
+            .checked_mul(h.div_ceil(4))?
+            .checked_mul(format.bytes_per_block())
+    }
 }
 
 #[cfg(test)]
@@ -802,6 +1030,120 @@ pub fn compress_with_mip_filter(
     filter: MipFilter,
 ) -> Option<Texture> {
     compress_single_impl(image, params, true, Some(filter))
+}
+
+/// Packs an image into a full mipmapped [`Texture`] of `format`, generating the mip chain with
+/// [`Image::generate_mips_with_options`] (including optional alpha-test coverage preservation)
+/// and encoding each level via [`RdoBcEncoder`].
+///
+/// # Errors
+///
+/// Returns [`EncodeError`] if `image` has no pixels, its dimensions do not match `image.pixels`,
+/// or `params` contains an invalid channel or mode mask.
+pub fn compress_with_mip_options(
+    image: &Image,
+    format: BlockFormat,
+    params: &RdoBcParams,
+    mip_options: MipOptions,
+) -> Result<Texture, EncodeError> {
+    let count = checked_pixel_count(image.width, image.height).ok_or(EncodeError::NoImage)?;
+    if count == 0 || image.pixels.len() != count {
+        return Err(EncodeError::NoImage);
+    }
+    let mips = image.generate_mips_with_options(mip_options);
+    if mips.is_empty() {
+        return Err(EncodeError::NoImage);
+    }
+    let mut local_params = *params;
+    local_params.format = format;
+    let mut encoder = RdoBcEncoder::new();
+    let mut levels = Vec::with_capacity(mips.len());
+    for mip in &mips {
+        encoder.init(mip, &local_params);
+        encoder.encode()?;
+        levels.push(encoder.take_blocks());
+    }
+    Ok(Texture::new(
+        format.into(),
+        image.width,
+        image.height,
+        levels,
+    ))
+}
+
+/// Encodes a tangent-space normal map [`Image`] into an unsigned [`TextureFormat::Bc5`] or
+/// signed [`TextureFormat::Bc5Signed`] [`Texture`], using [`MipFilter::NormalMap`] when
+/// `generate_mips` is `true` and [`rgbcx::encode_bc5_normal`] / [`rgbcx::encode_bc5s_normal`]
+/// across all available worker threads.
+#[must_use]
+pub fn compress_normal_map(image: &Image, generate_mips: bool, signed: bool) -> Texture {
+    let format = if signed {
+        TextureFormat::Bc5Signed
+    } else {
+        TextureFormat::Bc5
+    };
+    let valid = image.width != 0
+        && image.height != 0
+        && checked_pixel_count(image.width, image.height) == Some(image.pixels.len());
+    if !valid {
+        return Texture::new(format, image.width, image.height, Vec::new());
+    }
+
+    let encode_level = |lvl: &Image| -> Vec<u8> {
+        let blocks_x = lvl.width.div_ceil(4) as usize;
+        let blocks_y = lvl.height.div_ceil(4) as usize;
+        let mut packed = vec![0u8; blocks_x * blocks_y * 16];
+        let rows: Vec<(u32, &mut [u8])> = packed
+            .chunks_exact_mut(blocks_x * 16)
+            .enumerate()
+            .map(|(by, row)| (by as u32, row))
+            .collect();
+        let (w, h) = (lvl.width, lvl.height);
+        parallel::for_each(rows, parallel::worker_count(0), |(by, row)| {
+            for (bx, block) in row.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+                if signed {
+                    let mut tile = [[0i8; 2]; 16];
+                    for y in 0..4u32 {
+                        let py = (by * 4 + y).min(h - 1);
+                        for x in 0..4u32 {
+                            let px = (bx as u32 * 4 + x).min(w - 1);
+                            let rgba = lvl.pixel(px, py);
+                            let to_snorm = |c: u8| -> i8 {
+                                let f = (f32::from(c) * (2.0 / 255.0) - 1.0) * 127.0;
+                                let r = if f >= 0.0 { f + 0.5 } else { f - 0.5 };
+                                r.clamp(-127.0, 127.0) as i8
+                            };
+                            tile[(y * 4 + x) as usize] = [to_snorm(rgba[0]), to_snorm(rgba[1])];
+                        }
+                    }
+                    rgbcx::encode_bc5s_normal(block, tile.as_flattened(), 0, 1);
+                } else {
+                    let mut tile = [[0u8; 2]; 16];
+                    for y in 0..4u32 {
+                        let py = (by * 4 + y).min(h - 1);
+                        for x in 0..4u32 {
+                            let px = (bx as u32 * 4 + x).min(w - 1);
+                            let rgba = lvl.pixel(px, py);
+                            tile[(y * 4 + x) as usize] = [rgba[0], rgba[1]];
+                        }
+                    }
+                    rgbcx::encode_bc5_normal(block, tile.as_flattened(), 0, 1);
+                }
+            }
+        });
+        packed
+    };
+
+    let mut levels = Vec::new();
+    levels.push(encode_level(image));
+    if generate_mips {
+        let mut cur = image.clone();
+        while cur.width > 1 || cur.height > 1 {
+            cur = cur.half_filtered(MipFilter::NormalMap);
+            levels.push(encode_level(&cur));
+        }
+    }
+    Texture::new(format, image.width, image.height, levels)
 }
 
 fn encode_image_slice(images: &[Image], params: &RdoBcParams) -> Option<Vec<u8>> {
@@ -1493,7 +1835,7 @@ pub fn compress_hdr(
     threads: u32,
 ) -> Option<Texture> {
     compress_hdr_with(
-        std::slice::from_ref(image),
+        core::slice::from_ref(image),
         None,
         HdrPacker::Unsigned(settings),
         None,
@@ -1514,7 +1856,7 @@ pub fn compress_hdr_rdo(
     threads: u32,
 ) -> Option<Texture> {
     compress_hdr_with(
-        std::slice::from_ref(image),
+        core::slice::from_ref(image),
         None,
         HdrPacker::Unsigned(settings),
         Some(rdo),
@@ -1569,7 +1911,7 @@ pub fn compress_hdr_many_rdo(
 #[must_use]
 pub fn compress_hdr_thorough(image: &HdrImage, mipmaps: bool, threads: u32) -> Option<Texture> {
     compress_hdr_with(
-        std::slice::from_ref(image),
+        core::slice::from_ref(image),
         None,
         HdrPacker::UnsignedThorough,
         None,
@@ -1587,7 +1929,7 @@ pub fn compress_hdr_thorough_rdo(
     threads: u32,
 ) -> Option<Texture> {
     compress_hdr_with(
-        std::slice::from_ref(image),
+        core::slice::from_ref(image),
         None,
         HdrPacker::UnsignedThorough,
         Some(rdo),
@@ -1644,7 +1986,7 @@ pub fn compress_hdr_many_thorough_rdo(
 #[must_use]
 pub fn compress_hdr_signed(image: &HdrImage, mipmaps: bool, threads: u32) -> Option<Texture> {
     compress_hdr_with(
-        std::slice::from_ref(image),
+        core::slice::from_ref(image),
         None,
         HdrPacker::Signed,
         None,
@@ -1662,7 +2004,7 @@ pub fn compress_hdr_signed_rdo(
     threads: u32,
 ) -> Option<Texture> {
     compress_hdr_with(
-        std::slice::from_ref(image),
+        core::slice::from_ref(image),
         None,
         HdrPacker::Signed,
         Some(rdo),
