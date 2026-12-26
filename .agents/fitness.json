@@ -1,0 +1,127 @@
+{
+  "schemaVersion": "1.0.0",
+  "maxAgentLines": 100,
+  "importRules": [],
+  "bannedPatterns": [],
+  "maxFileLines": [
+    {
+      "name": "rust-module-line-cap",
+      "glob": "src/**/*.rs",
+      "excludeGlobs": [
+        "**/tests/**",
+        "**/*_test.rs",
+        "**/generated/**",
+        "src/bc6h.rs",
+        "src/bc6h_enc.rs",
+        "src/bc7e.rs",
+        "src/bc7enc.rs",
+        "src/ert.rs",
+        "src/image.rs",
+        "src/rdo_bc_encoder.rs",
+        "src/rgbcx.rs",
+        "src/rgbcx_tables.rs",
+        "src/texture.rs"
+      ],
+      "maxLines": 1500
+    },
+    {
+      "name": "source-god-file-ceiling",
+      "glob": "src/**/*",
+      "excludeGlobs": [
+        "**/tests/**",
+        "**/generated/**",
+        "**/*.lock",
+        "**/*.json",
+        "**/*.snap",
+        "src/bc6h.rs",
+        "src/bc6h_enc.rs",
+        "src/bc7e.rs",
+        "src/bc7enc.rs",
+        "src/ert.rs",
+        "src/image.rs",
+        "src/rdo_bc_encoder.rs",
+        "src/rgbcx.rs",
+        "src/rgbcx_tables.rs",
+        "src/texture.rs"
+      ],
+      "maxLines": 2000
+    },
+    {
+      "name": "day1-ratchet-src-bc6h-rs",
+      "glob": "src/bc6h.rs",
+      "maxLines": 2700
+    },
+    {
+      "name": "day1-ratchet-src-bc6h-enc-rs",
+      "glob": "src/bc6h_enc.rs",
+      "maxLines": 1550
+    },
+    {
+      "name": "day1-ratchet-src-bc7e-rs",
+      "glob": "src/bc7e.rs",
+      "maxLines": 5100
+    },
+    {
+      "name": "day1-ratchet-src-bc7enc-rs",
+      "glob": "src/bc7enc.rs",
+      "maxLines": 4400
+    },
+    {
+      "name": "day1-ratchet-src-ert-rs",
+      "glob": "src/ert.rs",
+      "maxLines": 1850
+    },
+    {
+      "name": "day1-ratchet-src-image-rs",
+      "glob": "src/image.rs",
+      "maxLines": 1700
+    },
+    {
+      "name": "day1-ratchet-src-rdo-bc-encoder-rs",
+      "glob": "src/rdo_bc_encoder.rs",
+      "maxLines": 2000
+    },
+    {
+      "name": "day1-ratchet-src-rgbcx-rs",
+      "glob": "src/rgbcx.rs",
+      "maxLines": 6300
+    },
+    {
+      "name": "day1-ratchet-src-rgbcx-tables-rs",
+      "glob": "src/rgbcx_tables.rs",
+      "maxLines": 10500
+    },
+    {
+      "name": "day1-ratchet-src-texture-rs",
+      "glob": "src/texture.rs",
+      "maxLines": 2650
+    }
+  ],
+  "_examples": {
+    "importRules": [
+      {
+        "name": "core-no-ui-or-db-imports",
+        "fromGlob": "src/core/**",
+        "forbidImportPattern": "from\\s+.*(ui|db)|use\\s+crate::(ui|db)"
+      }
+    ],
+    "bannedPatterns": [
+      {
+        "name": "no-unwrap-in-prod-rust",
+        "glob": "src/**/*.rs",
+        "excludeGlobs": [
+          "**/tests/**",
+          "**/*_test.rs"
+        ],
+        "pattern": "\\.unwrap\\("
+      }
+    ],
+    "maxFileLines": [
+      {
+        "name": "cap-python-module-size",
+        "glob": "src/**/*.py",
+        "maxLines": 800
+      }
+    ]
+  }
+}
